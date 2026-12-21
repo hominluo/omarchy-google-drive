@@ -7,6 +7,8 @@ points at afterwards.
 """
 
 import contextlib
+import errno
+import fcntl
 import importlib.util
 import io
 import os
@@ -109,7 +111,7 @@ class LockFileTests(TempDirCase):
 
 
 class RemoveTreeTests(TempDirCase):
-  def test_removes_nested_tree_but_never_follows_symlinks(self):
+  def test_removes_what_was_verified_and_never_follows_symlinks(self):
     outside = self.tmp / "outside"
     outside.mkdir()
     (outside / "precious").write_text("do not delete")
@@ -125,11 +127,23 @@ class RemoveTreeTests(TempDirCase):
 
     fd = os.open(tree, os.O_RDONLY | os.O_DIRECTORY)
     try:
-      mod.remove_tree_contents(fd, os.fstat(fd).st_dev)
+      with self.assertRaises(mod.NotVerified):
+        mod.snapshot_tree(fd, os.fstat(fd).st_dev)
+      verified = {
+        "a": (tree / "a").stat()[2:0:-1],
+        "a/b": (tree / "a" / "b").stat()[2:0:-1],
+        "a/b/file": mod.file_identity((tree / "a" / "b" / "file").stat()),
+        "top": mod.file_identity((tree / "top").stat()),
+      }
+      tally = [0]
+      kept = mod.remove_verified(fd, verified, tally)
     finally:
       os.close(fd)
 
-    self.assertEqual(list(tree.iterdir()), [])
+    # Links were never part of the proof, so they and their directory stay.
+    self.assertEqual(sorted(kept), ["a/dirlink", "filelink"])
+    self.assertEqual(tally[0], 3)
+    self.assertEqual(sorted(p.name for p in tree.iterdir()), ["a", "filelink"])
     self.assertEqual((outside / "precious").read_text(), "do not delete")
     self.assertEqual(victim_file.read_text(), "do not delete either")
 
@@ -137,10 +151,23 @@ class RemoveTreeTests(TempDirCase):
 FAKE_RCLONE = textwrap.dedent("""\
   #!/bin/sh
   # Records how it was called, resolves the source path from inside the child
-  # (where /proc/self/fd/N is meaningful), then optionally swaps the target
-  # directory out from under its name before returning.
+  # (where /proc/self/fd/N is meaningful), and answers --match - with every
+  # regular file it was asked about, like the real one. FAKE_HOOK is a shell
+  # snippet run in the source directory once the files are listed: what
+  # another program does while the check is still going.
   printf '%s\\n' "$@" > "$FAKE_LOG"
   readlink -f "$2" >> "$FAKE_LOG"
+  only=
+  for arg in "$@"; do
+    case "$arg" in "+ /"*) only=${arg#+ /} ;; esac
+  done
+  (
+    cd "$2" || exit 1
+    if [ -n "$only" ]; then printf '%s\\n' "$only"
+    else find . -type f | cut -c3- | grep -v "${FAKE_OMIT:-^$}"
+    fi
+    [ -z "$FAKE_HOOK" ] || eval "$FAKE_HOOK"
+  )
   if [ -n "$FAKE_SWAP" ]; then
     mv "$FAKE_SWAP" "$FAKE_SWAP.moved"
     mkdir "$FAKE_SWAP"
@@ -150,8 +177,11 @@ FAKE_RCLONE = textwrap.dedent("""\
     echo "ERROR : Local file system at $2: 1 differences found" >&2
     exit 1
   fi
+  [ -z "$FAKE_STDERR" ] || echo "$FAKE_STDERR" >&2
   exit 0
   """)
+
+FAKE_ENV = {"FAKE_SWAP": "", "FAKE_FAIL": "", "FAKE_HOOK": "", "FAKE_OMIT": "", "FAKE_STDERR": ""}
 
 
 class CleanupTests(TempDirCase):
@@ -174,7 +204,7 @@ class CleanupTests(TempDirCase):
       mock.patch.object(mod, "rclone_bin", return_value=str(self.rclone)),
       mock.patch.object(mod, "SELECTION_PATH", state / "selection.json"),
       mock.patch.object(mod, "LOCK_PATH", state / "sync.lock"),
-      mock.patch.dict(os.environ, {"FAKE_LOG": str(self.log), "FAKE_SWAP": "", "FAKE_FAIL": ""}),
+      mock.patch.dict(os.environ, {**FAKE_ENV, "FAKE_LOG": str(self.log)}),
     ]
     for patch in self.patches:
       patch.start()
@@ -214,17 +244,15 @@ class CleanupTests(TempDirCase):
     os.environ["FAKE_SWAP"] = str(self.folder / "Drop")
     result = self.cleanup()
     self.assertEqual(result["removed"], [])
-    # Refused, and says so: the directory it verified was emptied first.
+    # Refused before anything was deleted.
     self.assertEqual(len(result["refused"]), 1)
     self.assertEqual(result["refused"][0]["name"], "Drop")
     self.assertEqual(result["refused"][0]["reason"], "folder changed during cleanup")
-    self.assertTrue(result["refused"][0].get("partial"))
-    # The impostor under the name survives untouched…
+    self.assertNotIn("partial", result["refused"][0])
+    # The impostor under the name survives untouched, and so does the
+    # directory rclone verified.
     self.assertEqual((self.folder / "Drop" / "planted").read_text(), "planted\n")
-    # …and only the directory rclone actually verified was emptied.
-    moved = self.folder / "Drop.moved"
-    self.assertTrue(moved.is_dir())
-    self.assertEqual(list(moved.iterdir()), [])
+    self.assertEqual((self.folder / "Drop.moved" / "g").read_text(), "d" * 5)
 
   def test_symlink_in_place_of_a_folder_is_skipped(self):
     outside = self.tmp / "outside"
@@ -235,6 +263,134 @@ class CleanupTests(TempDirCase):
     self.assertEqual(result["removed"], ["Drop"])
     self.assertTrue((self.folder / "Linked").is_symlink())
     self.assertEqual((outside / "precious").read_text(), "p")
+
+
+class CleanupRaceTests(CleanupTests):
+  """Only what the check proved is on Drive may go, and only unchanged."""
+
+  def refused(self, result):
+    self.assertEqual(result["removed"], [])
+    self.assertEqual(len(result["refused"]), 1)
+    return result["refused"][0]
+
+  def assert_untouched(self, *extra):
+    drop = self.folder / "Drop"
+    self.assertEqual((drop / "g").stat().st_size > 0, True)
+    self.assertTrue((drop / "sub" / "f").exists())
+    for name in extra:
+      self.assertTrue((drop / name).exists(), name)
+
+  def test_a_file_added_during_the_check_spares_the_folder(self):
+    os.environ["FAKE_HOOK"] = "echo new > sub/added"
+    entry = self.refused(self.cleanup())
+    self.assertIn("changed during the check", entry["reason"])
+    self.assertNotIn("partial", entry)
+    self.assert_untouched("sub/added")
+
+  def test_an_edit_during_the_check_spares_the_folder(self):
+    # Same size, and the mtime put back: only the ctime tells.
+    os.environ["FAKE_HOOK"] = "cp -p g ../g.ref; printf XXXXX > g; touch -r ../g.ref g"
+    entry = self.refused(self.cleanup())
+    self.assertIn("changed during the check", entry["reason"])
+    self.assertEqual((self.folder / "Drop" / "g").read_text(), "XXXXX")
+    self.assert_untouched()
+
+  def test_a_file_missing_from_the_match_list_spares_the_folder(self):
+    os.environ["FAKE_OMIT"] = "^g$"
+    entry = self.refused(self.cleanup())
+    self.assertIn("not confirmed in Drive", entry["reason"])
+    self.assert_untouched()
+
+  def test_a_link_or_pipe_that_rclone_skips_spares_the_folder(self):
+    for make in (lambda p: p.symlink_to("/etc/hostname"), lambda p: os.mkfifo(p)):
+      odd = self.folder / "Drop" / "odd"
+      make(odd)
+      self.assertIn("no copy of", self.refused(self.cleanup())["reason"])
+      self.assert_untouched()
+      odd.unlink()
+
+  def test_a_size_only_comparison_is_no_proof(self):
+    os.environ["FAKE_STDERR"] = "NOTICE: Encrypted drive 'x:': 2 hashes could not be checked"
+    self.assertIn("only lets rclone compare sizes", self.refused(self.cleanup())["reason"])
+    self.assert_untouched()
+
+  def during_removal(self, action):
+    """Run `action` when the removal starts, after every check has passed."""
+    real = mod.remove_verified
+
+    def late(dfd, verified, tally, prefix=""):
+      if not prefix:
+        action()
+      return real(dfd, verified, tally, prefix)
+    return mock.patch.object(mod, "remove_verified", late)
+
+  def test_changes_after_the_last_check_are_kept_entry_by_entry(self):
+    drop = self.folder / "Drop"
+
+    def act():
+      (drop / "sub" / "late").write_text("late")
+      (drop / "g").write_text("edited")
+    with self.during_removal(act):
+      entry = self.refused(self.cleanup())
+    self.assertIn("kept 2 item(s)", entry["reason"])
+    self.assertTrue(entry["partial"])                 # sub/f was verified and went
+    self.assertFalse((drop / "sub" / "f").exists())
+    self.assertEqual((drop / "sub" / "late").read_text(), "late")
+    self.assertEqual((drop / "g").read_text(), "edited")
+    self.assertEqual([p.name for p in drop.iterdir() if p.name.startswith(".gdrive")], [])
+
+  def test_a_file_open_for_writing_is_kept(self):
+    with open(self.folder / "Drop" / "g", "a") as handle:
+      entry = self.refused(self.cleanup())
+      self.assertIn("first: g", entry["reason"])
+      handle.write("tail")
+    self.assertEqual((self.folder / "Drop" / "g").read_text(), "ddddd" + "tail")
+
+
+class UnlinkVerifiedTests(TempDirCase):
+  def setUp(self):
+    super().setUp()
+    self.file = self.tmp / "f"
+    self.file.write_text("one")
+    self.dfd = os.open(self.tmp, os.O_RDONLY | os.O_DIRECTORY)
+    self.addCleanup(os.close, self.dfd)
+    self.identity = mod.file_identity(self.file.stat())
+
+  def test_the_file_that_was_checked_goes(self):
+    self.assertTrue(mod.unlink_verified("f", self.dfd, self.identity))
+    self.assertEqual(list(self.tmp.iterdir()), [])
+
+  def test_a_file_saved_over_the_name_at_the_last_moment_stays(self):
+    real = os.rename
+
+    def replaced_first(src, dst, **kwargs):
+      (self.tmp / "new").write_text("two")
+      real(self.tmp / "new", self.file)          # an editor's atomic save
+      return real(src, dst, **kwargs)
+    with mock.patch.object(mod.os, "rename", replaced_first):
+      self.assertFalse(mod.unlink_verified("f", self.dfd, self.identity))
+    self.assertEqual([p.name for p in self.tmp.iterdir()], ["f"])
+    self.assertEqual(self.file.read_text(), "two")
+
+  def test_a_name_taken_again_is_never_overwritten(self):
+    (self.tmp / "aside").write_text("old")
+    with self.assertRaises(RuntimeError) as caught:
+      mod._put_back("aside", "f", self.dfd)
+    self.assertIn("aside", str(caught.exception))
+    self.assertEqual(self.file.read_text(), "one")
+    self.assertEqual((self.tmp / "aside").read_text(), "old")
+
+  def test_without_lease_support_the_identity_still_decides(self):
+    real = fcntl.fcntl
+
+    def no_leases(fd, op, *args):
+      if op == fcntl.F_SETLEASE:
+        raise OSError(errno.EINVAL, "no leases here")
+      return real(fd, op, *args)
+    with mock.patch.object(mod.fcntl, "fcntl", no_leases):
+      self.assertFalse(mod.unlink_verified("f", self.dfd, (*self.identity[:2], 99, *self.identity[3:])))
+      self.assertTrue(self.file.exists())
+      self.assertTrue(mod.unlink_verified("f", self.dfd, self.identity))
 
 
 if __name__ == "__main__":
@@ -763,7 +919,7 @@ class CleanupLockTests(TempDirCase):
       mock.patch.object(mod, "rclone_bin", return_value=str(self.rclone)),
       mock.patch.object(mod, "SELECTION_PATH", self.state / "selection.json"),
       mock.patch.object(mod, "LOCK_PATH", self.state / "sync.lock"),
-      mock.patch.dict(os.environ, {"FAKE_LOG": str(self.tmp / "log"), "FAKE_SWAP": "", "FAKE_FAIL": ""}),
+      mock.patch.dict(os.environ, {**FAKE_ENV, "FAKE_LOG": str(self.tmp / "log")}),
     ):
       patch.start()
       self.addCleanup(patch.stop)
@@ -781,10 +937,10 @@ class CleanupLockTests(TempDirCase):
     self.assertTrue((self.folder / "Drop" / "f").exists())
 
   def test_the_tree_is_emptied_while_the_lock_is_held(self):
-    real = mod.remove_tree_contents
+    real = mod.remove_verified
     seen = []
 
-    def spy(dfd, dev, tally=None):
+    def spy(dfd, verified, tally, prefix=""):
       other = mod.open_lock_file(mod.LOCK_PATH)
       try:
         try:
@@ -794,9 +950,9 @@ class CleanupLockTests(TempDirCase):
           seen.append("held")
       finally:
         other.close()
-      return real(dfd, dev, tally)
+      return real(dfd, verified, tally, prefix)
 
-    with mock.patch.object(mod, "remove_tree_contents", spy), \
+    with mock.patch.object(mod, "remove_verified", spy), \
          contextlib.redirect_stdout(io.StringIO()):
       self.assertEqual(mod.cmd_cleanup(self.args()), 0)
     self.assertEqual(seen, ["held"])   # nothing can write into it mid-removal
@@ -853,7 +1009,7 @@ class CleanupFileTests(TempDirCase):
       mock.patch.object(mod, "rclone_bin", return_value=str(self.rclone)),
       mock.patch.object(mod, "SELECTION_PATH", self.state / "selection.json"),
       mock.patch.object(mod, "LOCK_PATH", self.state / "sync.lock"),
-      mock.patch.dict(os.environ, {"FAKE_LOG": str(self.log), "FAKE_SWAP": "", "FAKE_FAIL": ""}),
+      mock.patch.dict(os.environ, {**FAKE_ENV, "FAKE_LOG": str(self.log)}),
     ):
       patch.start()
       self.addCleanup(patch.stop)

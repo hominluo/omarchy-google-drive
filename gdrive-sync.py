@@ -66,6 +66,7 @@ MAX_LIST_ENTRIES = 5000         # top-level folders the widget will show
 MAX_ITEM_BYTES = 64 << 10       # one lsjson row
 MAX_NAME_BYTES = 255            # NAME_MAX: rclone could not create a longer local name anyway
 CHECK_STDERR_BYTES = 256 << 10  # rclone check prints one line per differing file
+CHECK_MATCH_BYTES = 64 << 20    # …and one per matching file: the proof cleanup deletes by
 LOG_ROTATE_BYTES = 2 << 20
 LOG_TAIL_BYTES = 16384
 MAX_WALK_ENTRIES = 100_000
@@ -234,9 +235,10 @@ class Child:
 
 
 def run(command: list[str], timeout: float = 20, pass_fds: tuple[int, ...] = (), *,
-        max_stdout: int = MAX_OUTPUT, max_stderr: int = MAX_OUTPUT) -> tuple[int, str, str]:
+        max_stdout: int = MAX_OUTPUT, max_stderr: int = MAX_OUTPUT, raw: bool = False) -> tuple[int, str, str]:
   """(code, stdout, stderr). A child that overruns the deadline or a cap is
-  killed with its group and reported as 124 / 125 with empty output."""
+  killed with its group and reported as 124 / 125 with empty output. `raw`
+  leaves stdout untrimmed and decodes it the way Python decodes file names."""
   out = bytearray()
   try:
     with Child(command, timeout=timeout, max_stdout=max_stdout, max_stderr=max_stderr, pass_fds=pass_fds) as child:
@@ -252,6 +254,8 @@ def run(command: list[str], timeout: float = 20, pass_fds: tuple[int, ...] = (),
     return EXIT_TIMEOUT, "", f"Command timed out after {timeout:g}s"
   except ChildOutputTooLarge:
     return EXIT_TOO_LARGE, "", "Command produced too much output"
+  if raw:
+    return code, os.fsdecode(bytes(out)), err
   return code, bytes(out).decode("utf-8", "replace").strip(), err
 
 
@@ -572,30 +576,140 @@ def take_sync_lock(busy: str):
   return lock
 
 
-def remove_tree_contents(dfd: int, dev: int, tally: list[int] | None = None) -> int:
-  """Empty the directory behind `dfd` relative to that descriptor: symlinks
-  are unlinked rather than followed, names are never re-resolved from the
-  root, and a second filesystem is never crossed. Returns how many entries it
-  removed; `tally` is updated as each one goes, so a caller can tell a failure
-  that came after a partial removal."""
-  removed = tally if tally is not None else [0]
+class NotVerified(RuntimeError):
+  """Something in a tree cannot be, or was not, proven to be on Drive."""
+
+
+def file_identity(info: os.stat_result) -> tuple[int, ...]:
+  """What must not have moved for a file to still be the one that was
+  checked. Any write, truncation or replacement changes the ctime, which a
+  program cannot set back the way it can an mtime."""
+  return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def snapshot_tree(dfd: int, dev: int, prefix: str = "", found: dict[str, tuple[int, ...]] | None = None) -> dict[str, tuple[int, ...]]:
+  """Every entry under the directory behind `dfd`: relative path ->
+  file_identity() for a file, (device, inode) for a directory. Raises
+  NotVerified for anything rclone would skip rather than compare (a symlink,
+  a socket, a pipe) and for a directory on another filesystem."""
+  out = {} if found is None else found
   with os.scandir(dfd) as scan:
-    entries = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in scan]
-  for name, is_dir in entries:
-    if not is_dir:
-      os.unlink(name, dir_fd=dfd)
-      removed[0] += 1
+    names = [entry.name for entry in scan]
+  for name in names:
+    path = prefix + name
+    info = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    if stat.S_ISREG(info.st_mode):
+      out[path] = file_identity(info)
+      continue
+    if not stat.S_ISDIR(info.st_mode):
+      raise NotVerified(f"{path} is a link or a special file, which Drive has no copy of")
+    if info.st_dev != dev:
+      raise NotVerified(f"{path} is on another filesystem; refusing to remove it")
+    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+    try:
+      here = os.fstat(child)
+      if (here.st_dev, here.st_ino) != (info.st_dev, info.st_ino):
+        raise NotVerified(f"{path} changed during the check")
+      out[path] = (info.st_dev, info.st_ino)
+      snapshot_tree(child, dev, path + "/", out)
+    finally:
+      os.close(child)
+  return out
+
+
+def is_file_identity(identity: tuple[int, ...]) -> bool:
+  return len(identity) > 2
+
+
+def unlink_verified(name: str, dfd: int, expected: tuple[int, ...]) -> bool:
+  """Delete `name` only while it is the file `expected` describes; False
+  leaves it where it is.
+
+  A read lease says nobody has the file open for writing, and that nobody
+  starts to without us knowing. The file is then renamed to a name only this
+  process knows and looked at again, so what gets unlinked is the inode that
+  was checked, not one an editor saved over the name a moment ago."""
+  try:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+  except OSError:
+    return False
+  try:
+    leased = True
+    try:
+      fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+    except OSError as error:
+      if error.errno in (errno.EAGAIN, errno.EACCES):
+        return False              # open for writing somewhere, or not ours
+      leased = False              # this filesystem has no leases
+    if file_identity(os.fstat(fd)) != expected:
+      return False
+    aside = f".gdrive-cleanup-{secrets.token_hex(12)}"
+    try:
+      os.rename(name, aside, src_dir_fd=dfd, dst_dir_fd=dfd)
+    except FileNotFoundError:
+      return False
+    moved = os.stat(aside, dir_fd=dfd, follow_symlinks=False)
+    # The rename itself moves the ctime; everything else must still hold.
+    same = file_identity(moved)[:4] == expected[:4]
+    if same and (not leased or fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_RDLCK):
+      os.unlink(aside, dir_fd=dfd)
+      return True
+    _put_back(aside, name, dfd)
+    return False
+  finally:
+    os.close(fd)
+
+
+def _put_back(aside: str, name: str, dfd: int) -> None:
+  """Undo a rename without replacing a file that has taken the name since;
+  in that case the content stays beside it under the temporary name."""
+  try:
+    os.link(aside, name, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+  except FileExistsError:
+    raise RuntimeError(f"{name} was replaced during cleanup; the earlier copy is kept as {aside}") from None
+  os.unlink(aside, dir_fd=dfd)
+
+
+def remove_verified(dfd: int, verified: dict[str, tuple[int, ...]], tally: list[int], prefix: str = "") -> list[str]:
+  """Delete from the directory behind `dfd` exactly the entries in
+  `verified`, each only while it is still what was checked. Names are never
+  re-resolved from the root. Returns the paths that were kept: added or
+  changed since the check. `tally` counts what went, so a caller can tell a
+  failure that came after a partial removal."""
+  kept: list[str] = []
+  with os.scandir(dfd) as scan:
+    names = [entry.name for entry in scan]
+  for name in names:
+    path = prefix + name
+    expected = verified.get(path)
+    if expected is None:
+      kept.append(path)
+    elif is_file_identity(expected):
+      if unlink_verified(name, dfd, expected):
+        tally[0] += 1
+      else:
+        kept.append(path)
     else:
-      child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
       try:
-        if os.fstat(child).st_dev != dev:
-          raise RuntimeError(f"{name} is on another filesystem; refusing to remove it")
-        remove_tree_contents(child, dev, removed)
+        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+      except OSError:
+        kept.append(path)
+        continue
+      try:
+        here = os.fstat(child)
+        inside = [path] if (here.st_dev, here.st_ino) != expected else remove_verified(child, verified, tally, path + "/")
       finally:
         os.close(child)
-      os.rmdir(name, dir_fd=dfd)
-      removed[0] += 1
-  return removed[0]
+      if not inside:
+        try:
+          os.rmdir(name, dir_fd=dfd)   # refuses a directory something was just added to
+          tally[0] += 1
+        except OSError as error:
+          if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+            raise
+          inside = [path]
+      kept += inside
+  return kept
 
 
 def write_json(path: Path, payload: Any) -> None:
@@ -1474,18 +1588,80 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
   only after proving the files still exist on Drive. Nothing is removed on a
   failed check, and the check and the removal share one open directory
   descriptor, so whatever the name points at by the time the check finishes is
-  never what gets deleted. The sync lock is held throughout, so no bisync can
-  write into a tree while it is being emptied."""
+  never what gets deleted. Within it, only the files rclone listed as matching
+  go, and only while they are unchanged since before the check: a file added
+  or edited meanwhile stays. The sync lock is held throughout, so no bisync
+  can write into a tree while it is being emptied."""
   remote = normalize_remote(args.remote)
   folder = normalize_path(args.folder, "~/Google Drive")
   rclone = rclone_bin()
   if not rclone:
     raise RuntimeError("rclone is not installed")
   lock = take_sync_lock("a sync is running; clean up again when it finishes")
+  # The kernel announces a broken lease (unlink_verified) with SIGIO, whose
+  # default action would end this process between two files.
+  previous = signal.signal(signal.SIGIO, signal.SIG_IGN)
   try:
     return cleanup_locked(remote, folder, rclone, args.only or [])
   finally:
+    signal.signal(signal.SIGIO, previous)
     lock.close()
+
+
+# rclone's closing line when a pair had no hash in common (a crypt remote).
+NO_HASH = re.compile(r"\b[1-9]\d* hashes could not be checked")
+
+
+def check_against_drive(rclone: str, fd: int, target: str, shown: Path, deadline: float,
+                        filters: Iterable[str] = ()) -> set[str]:
+  """The files under the directory `fd` whose contents rclone found on Drive.
+
+  rclone reads through the descriptor, so it checks exactly the directory
+  that is emptied afterwards, whatever its name resolves to meanwhile. Exit
+  code 0 alone is no proof for every entry: rclone skips links and special
+  files, and a filter in its environment hides files, all without failing.
+  Only a file named in the --match list counts. Raises NotVerified."""
+  fd_path = f"/proc/self/fd/{fd}"
+  code, out, err = run(
+    [rclone, "check", fd_path, target, "--one-way", "--drive-skip-gdocs", "--match", "-", *filters],
+    timeout=max(30.0, deadline - time.monotonic()),
+    pass_fds=(fd,),
+    max_stdout=CHECK_MATCH_BYTES,
+    max_stderr=CHECK_STDERR_BYTES,   # one line per differing file, and the remote decides how many
+    raw=True,
+  )
+  if code != 0:
+    raise NotVerified((err or "verification failed").replace(fd_path, str(shown)))
+  if NO_HASH.search(err):
+    raise NotVerified("this remote only lets rclone compare sizes, which does not prove the contents")
+  return set(out.split("\n"))
+
+
+def clean_folder(name: str, dfd: int, folder_fd: int, dev: int, remote: str, shown: Path,
+                 rclone: str, deadline: float, gone: list[int]) -> None:
+  """Verify, then delete, one deselected folder that is open as `dfd`.
+  Raises when any of it has to stay; `gone` counts what went before that."""
+  before = snapshot_tree(dfd, dev)
+  matched = check_against_drive(rclone, dfd, f"{remote}:{name}", shown, deadline)
+  missing = [path for path, identity in before.items() if is_file_identity(identity) and path not in matched]
+  if missing:
+    raise NotVerified(f"{len(missing)} file(s) not confirmed in Drive, first: {missing[0]}")
+  # Anything that already changed spares the whole folder…
+  if snapshot_tree(dfd, dev) != before:
+    raise NotVerified("files changed during the check; clean up again")
+  info = os.fstat(dfd)
+  identity = (info.st_dev, info.st_ino)
+  current = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
+  if (current.st_dev, current.st_ino) != identity:
+    raise NotVerified("folder changed during cleanup")
+  # …and what changes from here on is caught entry by entry.
+  kept = remove_verified(dfd, before, gone)
+  if kept:
+    raise NotVerified(f"kept {len(kept)} item(s) added or changed after the check, first: {kept[0]}")
+  current = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
+  if (current.st_dev, current.st_ino) != identity:
+    raise RuntimeError("folder changed during cleanup")
+  os.rmdir(name, dir_fd=folder_fd)
 
 
 def cleanup_locked(remote: str, folder: Path, rclone: str, only: list[str]) -> int:
@@ -1520,27 +1696,9 @@ def cleanup_locked(remote: str, folder: Path, rclone: str, only: list[str]) -> i
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_dev != folder_dev:
           refused.append({"name": name, "reason": "not a plain folder owned by you"})
           continue
-        identity = (info.st_dev, info.st_ino)
-        # rclone reads through the descriptor, so it verifies exactly the
-        # directory emptied below, whatever the name resolves to meanwhile.
-        fd_path = f"/proc/self/fd/{dfd}"
-        code, out, err = run(
-          [rclone, "check", fd_path, f"{remote}:{name}", "--one-way", "--drive-skip-gdocs"],
-          timeout=max(30.0, deadline - time.monotonic()),
-          pass_fds=(dfd,),
-          max_stderr=CHECK_STDERR_BYTES,   # one line per differing file, and the remote decides how many
-        )
-        if code != 0:
-          reason = (err or out or "verification failed").replace(fd_path, str(folder / name))
-          refused.append({"name": name, "reason": clean_text(reason)})
-          continue
         gone = [0]
         try:
-          remove_tree_contents(dfd, folder_dev, gone)
-          current = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
-          if (current.st_dev, current.st_ino) != identity:
-            raise RuntimeError("folder changed during cleanup")
-          os.rmdir(name, dir_fd=folder_fd)
+          clean_folder(name, dfd, folder_fd, folder_dev, remote, folder / name, rclone, deadline, gone)
         except (OSError, RuntimeError) as error:
           entry: dict[str, Any] = {"name": name, "reason": clean_text(str(error))}
           if gone[0]:
@@ -1560,26 +1718,15 @@ def cleanup_locked(remote: str, folder: Path, rclone: str, only: list[str]) -> i
       if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
         refused.append({"name": name, "reason": "not a plain file owned by you"})
         continue
-      identity = (info.st_dev, info.st_ino)
       # The same proof as for a folder: the sync root through its descriptor,
       # narrowed to this one name, against the root of the Drive.
-      fd_path = f"/proc/self/fd/{folder_fd}"
-      code, out, err = run(
-        [rclone, "check", fd_path, f"{remote}:", "--one-way", "--drive-skip-gdocs",
-         "--filter", "+ /" + escape_glob(name), "--filter", "- **"],
-        timeout=max(30.0, deadline - time.monotonic()),
-        pass_fds=(folder_fd,),
-        max_stderr=CHECK_STDERR_BYTES,
-      )
-      if code != 0:
-        reason = (err or out or "verification failed").replace(fd_path, str(folder))
-        refused.append({"name": name, "reason": clean_text(reason)})
-        continue
       try:
-        current = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
-        if (current.st_dev, current.st_ino) != identity:
-          raise RuntimeError("file changed during cleanup")
-        os.unlink(name, dir_fd=folder_fd)
+        matched = check_against_drive(rclone, folder_fd, f"{remote}:", folder, deadline,
+                                      ["--filter", "+ /" + escape_glob(name), "--filter", "- **"])
+        if name not in matched:
+          raise NotVerified("not confirmed in Drive")
+        if not unlink_verified(name, folder_fd, file_identity(info)):
+          raise NotVerified("file changed during cleanup")
       except (OSError, RuntimeError) as error:
         refused.append({"name": name, "reason": clean_text(str(error))})
         continue

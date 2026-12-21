@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 BarWidget {
@@ -14,7 +15,7 @@ BarWidget {
     : false
   readonly property color iconColor: panelLoader.item
     ? panelLoader.item.barIconColor
-    : (bar ? bar.barForeground : Color.foreground)
+    : (bar ? bar.barForeground : Commons.Color.foreground)
   readonly property bool driveActive: panelLoader.item ? panelLoader.item.driveActive === true : false
   readonly property bool driveSyncing: panelLoader.item ? panelLoader.item.driveSyncing === true : false
   readonly property string driveStatus: panelLoader.item ? panelLoader.item.driveStatus : "Checking…"

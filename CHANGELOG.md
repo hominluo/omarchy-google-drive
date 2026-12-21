@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.4 — 2026-12-20
+
+- **Clean up** deletes only the files the check proved are in Drive. It used
+  to empty the folder once `rclone check` had passed, so a file added or
+  edited after that was deleted without a copy. Now:
+  - only files rclone lists as matching count. Links and special files, which
+    rclone skips without failing, keep the folder in place;
+  - a folder in which anything changed while the check ran is left alone;
+  - each file is compared once more as it goes. One that was added, edited,
+    replaced or is open for writing stays, and the panel says so;
+  - a remote that only lets rclone compare sizes (`crypt`) is refused.
+- Qt 6.12 (Omarchy 4.5 and later) has a `Color` type of its own that can hide
+  the shell's palette. The plugin now names the palette as `Commons.Color`.
+
 ## 1.0.3 — 2026-11-01
 
 Correctness fixes from a full review of the backend, the QML front end and the

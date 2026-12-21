@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Shapes
 import qs.Commons
+import qs.Commons as Commons
 
 // The Google Drive mark drawn to Google's real 2020 geometry, but wearing the
 // Omarchy theme instead of Google's palette.
@@ -18,7 +19,7 @@ Item {
   id: root
 
   property real iconSize: Style.font.icon
-  property color color: Color.foreground
+  property color color: Commons.Color.foreground
 
   readonly property real viewWidth: 87.3
   readonly property real viewHeight: 78
