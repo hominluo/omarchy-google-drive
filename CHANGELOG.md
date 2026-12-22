@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.5 — 2026-12-22
+
+- **Clean up** no longer takes `rclone check` at its word. A size-only setting
+  in the rclone config or environment makes it report an equal-size file as
+  matching, without the warning 1.0.4 looked for, so a file edited locally
+  could be deleted while Drive held an older version. Each file is now hashed
+  locally and compared with the MD5 Drive stores for it; a file that differs,
+  or that Drive gives no checksum for, keeps its folder in place.
+
 ## 1.0.4 — 2026-12-20
 
 - **Clean up** deletes only the files the check proved are in Drive. It used

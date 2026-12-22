@@ -12,6 +12,7 @@ import fcntl
 import importlib.util
 import io
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -155,12 +156,23 @@ FAKE_RCLONE = textwrap.dedent("""\
   # regular file it was asked about, like the real one. FAKE_HOOK is a shell
   # snippet run in the source directory once the files are listed: what
   # another program does while the check is still going.
-  printf '%s\\n' "$@" > "$FAKE_LOG"
-  readlink -f "$2" >> "$FAKE_LOG"
   only=
   for arg in "$@"; do
     case "$arg" in "+ /"*) only=${arg#+ /} ;; esac
   done
+  # hashsum answers from FAKE_DRIVE, the copy "on Drive": what Drive holds,
+  # whatever the local tree looks like by now.
+  if [ "$1" = hashsum ]; then
+    printf '%s\\n' "$@" > "$FAKE_LOG.hashsum"
+    [ -n "$FAKE_DRIVE" ] || { echo "no FAKE_DRIVE" >&2; exit 3; }
+    cd "$FAKE_DRIVE/${3#*:}" || exit 1
+    if [ -n "$only" ]; then md5sum -- "$only"
+    else find . -type f -exec md5sum {} + | sed 's#  \\./#  #'
+    fi
+    exit 0
+  fi
+  printf '%s\\n' "$@" > "$FAKE_LOG"
+  readlink -f "$2" >> "$FAKE_LOG"
   (
     cd "$2" || exit 1
     if [ -n "$only" ]; then printf '%s\\n' "$only"
@@ -181,7 +193,15 @@ FAKE_RCLONE = textwrap.dedent("""\
   exit 0
   """)
 
-FAKE_ENV = {"FAKE_SWAP": "", "FAKE_FAIL": "", "FAKE_HOOK": "", "FAKE_OMIT": "", "FAKE_STDERR": ""}
+def mirror_to_drive(test, folder: Path) -> Path:
+  """What Drive holds: a copy of `folder` as it is now, for the fake's hashsum."""
+  drive = test.tmp / "drive"
+  shutil.copytree(folder, drive, symlinks=True)
+  os.environ["FAKE_DRIVE"] = str(drive)
+  return drive
+
+
+FAKE_ENV = {"FAKE_DRIVE": "", "FAKE_SWAP": "", "FAKE_FAIL": "", "FAKE_HOOK": "", "FAKE_OMIT": "", "FAKE_STDERR": ""}
 
 
 class CleanupTests(TempDirCase):
@@ -210,6 +230,7 @@ class CleanupTests(TempDirCase):
       patch.start()
       self.addCleanup(patch.stop)
     mod.save_selection({"folders": ["Keep"], "rootFiles": True})
+    self.drive = mirror_to_drive(self, self.folder)
 
   def cleanup(self, only=()):
     out = io.StringIO()
@@ -345,6 +366,35 @@ class CleanupRaceTests(CleanupTests):
       self.assertIn("first: g", entry["reason"])
       handle.write("tail")
     self.assertEqual((self.folder / "Drop" / "g").read_text(), "ddddd" + "tail")
+
+
+class ContentProofTests(CleanupRaceTests):
+  """rclone check's "matching" is not proof: a size-only setting makes an
+  equal-size file match. Drive's own checksum has to agree."""
+
+  def test_an_equal_size_file_with_other_contents_spares_the_folder(self):
+    (self.drive / "Drop" / "g").write_text("X" * 5)   # what Drive holds now
+    entry = self.refused(self.cleanup())
+    self.assertIn("differ from Drive", entry["reason"])
+    self.assertIn("first: g", entry["reason"])
+    self.assertNotIn("partial", entry)
+    self.assert_untouched()
+
+  def test_a_file_drive_gives_no_checksum_for_is_not_proven(self):
+    (self.drive / "Drop" / "sub" / "f").unlink()
+    self.assertIn("differ from Drive or have no checksum", self.refused(self.cleanup())["reason"])
+    self.assert_untouched()
+
+  def test_unreadable_checksums_remove_nothing(self):
+    os.environ["FAKE_DRIVE"] = ""
+    self.assertIn("no FAKE_DRIVE", self.refused(self.cleanup())["reason"])
+    self.assert_untouched()
+
+  def test_the_checksums_come_from_drive_not_a_local_path(self):
+    self.cleanup()
+    argv = Path(str(self.log) + ".hashsum").read_text().splitlines()
+    self.assertEqual(argv[:3], ["hashsum", "MD5", "gdrive:Drop"])
+    self.assertIn("--drive-skip-gdocs", argv)
 
 
 class UnlinkVerifiedTests(TempDirCase):
@@ -924,6 +974,7 @@ class CleanupLockTests(TempDirCase):
       patch.start()
       self.addCleanup(patch.stop)
     mod.save_selection({"folders": [], "rootFiles": True})
+    mirror_to_drive(self, self.folder)
 
   def args(self):
     return Namespace(remote="gdrive", folder=str(self.folder), only=[])
@@ -972,6 +1023,7 @@ class CleanupLockTests(TempDirCase):
     nested = self.folder / "Drop" / "sub"
     nested.mkdir()
     (nested / "deep").write_text("d")
+    shutil.copytree(nested, Path(os.environ["FAKE_DRIVE"]) / "Drop" / "sub")   # on Drive too
     real = mod.os.rmdir
 
     def fail_inside(path, *args, **kwargs):
@@ -1014,6 +1066,7 @@ class CleanupFileTests(TempDirCase):
       patch.start()
       self.addCleanup(patch.stop)
     mod.save_selection({"folders": ["nested"], "rootFiles": False})
+    self.drive = mirror_to_drive(self, self.folder)
 
   def cleanup(self):
     out = io.StringIO()
@@ -1035,6 +1088,17 @@ class CleanupFileTests(TempDirCase):
     self.assertEqual(argv[argv.index("--filter"):], ["--filter", "+ /loose.txt", "--filter", "- **"])
     self.assertEqual(argv[2], "gdrive:")   # the root of the Drive
     self.assertTrue((self.folder / "nested" / "f").exists())
+
+  def test_a_loose_file_drive_holds_other_contents_of_is_kept(self):
+    (self.drive / "loose.txt").write_text("y" * self.loose.stat().st_size)
+    code, result = self.cleanup()
+    self.assertEqual(code, 1)
+    self.assertEqual(result["removed"], [])
+    self.assertIn("differ from Drive", result["refused"][0]["reason"])
+    self.assertTrue(self.loose.exists())
+    argv = Path(str(self.log) + ".hashsum").read_text().splitlines()
+    self.assertEqual(argv[2], "gdrive:")
+    self.assertEqual(argv[argv.index("--filter"):], ["--filter", "+ /loose.txt", "--filter", "- **"])
 
   def test_a_failed_check_keeps_the_file(self):
     os.environ["FAKE_FAIL"] = "1"

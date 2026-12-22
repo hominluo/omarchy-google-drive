@@ -1637,6 +1637,65 @@ def check_against_drive(rclone: str, fd: int, target: str, shown: Path, deadline
   return set(out.split("\n"))
 
 
+MD5_HEX = re.compile(r"[0-9a-f]{32}")
+
+
+def drive_md5s(rclone: str, target: str, deadline: float, filters: Iterable[str] = ()) -> dict[str, str]:
+  """Drive's own MD5 of every file under `target`, by relative path.
+
+  `rclone check` alone is no proof of contents: a size-only setting in the
+  user's rclone config or environment makes it report an equal-size file as
+  matching, without the warning it prints for a missing hash. The checksum
+  Drive stores for each file is computed by Drive, so it says what Drive
+  holds whatever rclone is told about comparing. A file it gives no MD5 for
+  is left out, and so is not proven."""
+  code, out, err = run(
+    [rclone, "hashsum", "MD5", target, "--drive-skip-gdocs", *filters],
+    timeout=max(30.0, deadline - time.monotonic()),
+    max_stdout=CHECK_MATCH_BYTES,
+    max_stderr=CHECK_STDERR_BYTES,
+    raw=True,
+  )
+  if code != 0:
+    raise NotVerified(clean_text(err) or "could not read the files' checksums from Drive")
+  sums: dict[str, str] = {}
+  for line in out.split("\n"):
+    digest, sep, path = line.partition("  ")
+    if sep and path and MD5_HEX.fullmatch(digest):
+      sums[path] = digest
+  return sums
+
+
+def local_md5(dfd: int, path: str) -> str:
+  """MD5 of the file at `path` under the directory `dfd`, without following
+  a link at any step."""
+  parts = path.split("/")
+  fd = os.dup(dfd)
+  try:
+    for part in parts[:-1]:
+      child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+      os.close(fd)
+      fd = child
+    file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+  finally:
+    os.close(fd)
+  digest = hashlib.md5(usedforsecurity=False)
+  with open(file_fd, "rb") as handle:
+    for chunk in iter(lambda: handle.read(1 << 20), b""):
+      digest.update(chunk)
+  return digest.hexdigest()
+
+
+def contents_on_drive(rclone: str, dfd: int, paths: list[str], target: str, deadline: float,
+                      filters: Iterable[str] = ()) -> None:
+  """Raise NotVerified unless every path's local bytes hash to the MD5 that
+  Drive stores for it."""
+  sums = drive_md5s(rclone, target, deadline, filters)
+  differ = [path for path in paths if sums.get(path) != local_md5(dfd, path)]
+  if differ:
+    raise NotVerified(f"{len(differ)} file(s) differ from Drive or have no checksum there, first: {differ[0]}")
+
+
 def clean_folder(name: str, dfd: int, folder_fd: int, dev: int, remote: str, shown: Path,
                  rclone: str, deadline: float, gone: list[int]) -> None:
   """Verify, then delete, one deselected folder that is open as `dfd`.
@@ -1647,6 +1706,10 @@ def clean_folder(name: str, dfd: int, folder_fd: int, dev: int, remote: str, sho
   if missing:
     raise NotVerified(f"{len(missing)} file(s) not confirmed in Drive, first: {missing[0]}")
   # Anything that already changed spares the whole folder…
+  if snapshot_tree(dfd, dev) != before:
+    raise NotVerified("files changed during the check; clean up again")
+  files = [path for path, identity in before.items() if is_file_identity(identity)]
+  contents_on_drive(rclone, dfd, files, f"{remote}:{name}", deadline)
   if snapshot_tree(dfd, dev) != before:
     raise NotVerified("files changed during the check; clean up again")
   info = os.fstat(dfd)
@@ -1725,6 +1788,8 @@ def cleanup_locked(remote: str, folder: Path, rclone: str, only: list[str]) -> i
                                       ["--filter", "+ /" + escape_glob(name), "--filter", "- **"])
         if name not in matched:
           raise NotVerified("not confirmed in Drive")
+        contents_on_drive(rclone, folder_fd, [name], f"{remote}:", deadline,
+                          ["--filter", "+ /" + escape_glob(name), "--filter", "- **"])
         if not unlink_verified(name, folder_fd, file_identity(info)):
           raise NotVerified("file changed during cleanup")
       except (OSError, RuntimeError) as error:

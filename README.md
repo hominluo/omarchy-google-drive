@@ -145,8 +145,9 @@ the folder instead of toggling it.
 Unticking a folder only *stops syncing* it. The files stay, and the panel says
 how much room they take. Turning off **Loose files at the top of Drive** does the
 same for files in the root of the folder. **Clean up** deletes both, but only
-after `rclone check --one-way` proves every local file still exists in Drive; an
-entry that fails the check is left alone and reported. A file added or edited
+after `rclone check --one-way` finds every local file in Drive and each one's
+MD5 matches the checksum Drive stores for it; an entry that fails either check
+is left alone and reported. A file added or edited
 since the check started is kept, and so is a folder holding a link, which Drive
 has no copy of. Cleanup waits while a sync is running.
 
