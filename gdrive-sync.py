@@ -49,7 +49,22 @@ SERVICE = "omarchy-gdrive-sync.service"
 BROWSE_SERVICE = "omarchy-gdrive-browse.service"
 TIMER = "omarchy-gdrive-sync.timer"
 
+# One widget can hold several sources: the Drive in the bar settings, more
+# accounts, and Shared Drives. The first keeps the paths and unit names above;
+# every other one is a profile with its own state directory and units, so a
+# source never shares a filters file, a baseline, a lock or a timer with
+# another. use_profile() points this process at one of them.
+BASE_STATE_DIR = STATE_DIR
+SHARED_PATH = BASE_STATE_DIR / "shared-drives.json"
+SHARED_LOCK_PATH = BASE_STATE_DIR / "shared-drives.lock"
+PROFILE = ""
+PROFILE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,23}-[0-9a-f]{10}")
+
 REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
+# A Shared Drive is the account's own remote with two options overridden, in
+# rclone's connection-string form. Only this exact shape is accepted.
+DRIVE_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
+SHARED_REMOTE_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9 ._-]*),team_drive=([A-Za-z0-9_-]{8,64}),root_folder_id=")
 GLOB_SPECIALS = set("\\*?[]{}")
 SKIP_LOCAL = {".rclone-bisync", "lost+found"}
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -69,6 +84,9 @@ CHECK_STDERR_BYTES = 256 << 10  # rclone check prints one line per differing fil
 CHECK_MATCH_BYTES = 64 << 20    # …and one per matching file: the proof cleanup deletes by
 LOG_ROTATE_BYTES = 2 << 20
 LOG_TAIL_BYTES = 16384
+MAX_ACCOUNTS = 12               # accounts beside the first one
+MAX_SHARED_DRIVES = 500         # Shared Drives one account may list
+MAX_SHARED_ADDED = 64           # …and how many of them can be added at once
 MAX_WALK_ENTRIES = 100_000
 MAX_WALK_SECONDS = 2.0
 ABOUT_CACHE_SECONDS = 60
@@ -416,9 +434,53 @@ def rclone_bin() -> str | None:
 
 def normalize_remote(value: str) -> str:
   remote = (value or "gdrive").strip().removesuffix(":").strip()
-  if not REMOTE_RE.fullmatch(remote):
+  if not REMOTE_RE.fullmatch(remote) and not SHARED_REMOTE_RE.fullmatch(remote):
     raise ValueError("Remote name may only contain letters, numbers, spaces, dots, underscores, and hyphens")
   return remote
+
+
+def base_remote(remote: str) -> str:
+  """The configured rclone remote behind `remote`, which may be one of its
+  Shared Drives."""
+  return remote.partition(",")[0]
+
+
+def shared_remote(remote: str, drive_id: str) -> str:
+  if not DRIVE_ID_RE.fullmatch(drive_id):
+    raise ValueError("Not a Shared Drive ID")
+  return f"{remote},team_drive={drive_id},root_folder_id="
+
+
+def profile_key(remote: str) -> str:
+  """A stable name for a source, fit for a directory and a unit name. The
+  digest keeps two remotes apart whose readable parts come out the same."""
+  readable = re.sub(r"[^a-z0-9]+", "-", base_remote(remote).lower()).strip("-")[:24].strip("-") or "drive"
+  return f"{readable}-{hashlib.sha256(remote.encode()).hexdigest()[:10]}"
+
+
+def unit_names(profile: str) -> tuple[str, str, str]:
+  suffix = f"-{profile}" if profile else ""
+  return (f"omarchy-gdrive-sync{suffix}.service", f"omarchy-gdrive-browse{suffix}.service",
+          f"omarchy-gdrive-sync{suffix}.timer")
+
+
+def use_profile(profile: str) -> None:
+  """Point every per-source path and unit name at one profile."""
+  global PROFILE, STATE_DIR, SELECTION_PATH, FILTERS_PATH, STATE_PATH, CACHE_PATH
+  global LOG_PATH, MOUNT_LOG_PATH, WORKDIR, LOCK_PATH, SERVICE, BROWSE_SERVICE, TIMER
+  if profile and not PROFILE_RE.fullmatch(profile):
+    raise ValueError("Not a valid profile name")
+  PROFILE = profile
+  STATE_DIR = BASE_STATE_DIR / "profiles" / profile if profile else BASE_STATE_DIR
+  SELECTION_PATH = STATE_DIR / "selection.json"
+  FILTERS_PATH = STATE_DIR / "filters.txt"
+  STATE_PATH = STATE_DIR / "state.json"
+  CACHE_PATH = STATE_DIR / "cache.json"
+  LOG_PATH = STATE_DIR / "sync.log"
+  MOUNT_LOG_PATH = STATE_DIR / "mount.log"
+  WORKDIR = STATE_DIR / "workdir"
+  LOCK_PATH = STATE_DIR / "sync.lock"
+  SERVICE, BROWSE_SERVICE, TIMER = unit_names(profile)
 
 
 def normalize_path(value: str, fallback: str) -> Path:
@@ -728,7 +790,9 @@ def load_selection() -> dict[str, Any]:
     print(f"ignoring {len(folders) - len(kept)} invalid folder name(s) in selection.json", file=sys.stderr)
   return {
     "folders": sorted(dict.fromkeys(kept), key=str.casefold)[:MAX_LIST_ENTRIES],
-    "rootFiles": data.get("rootFiles", True) is not False,
+    # The first source has always started with loose files on. An added one
+    # starts with nothing, so adding it downloads nothing.
+    "rootFiles": data.get("rootFiles", not PROFILE) is not False,
   }
 
 
@@ -833,14 +897,16 @@ def unit_sources(remote: str, folder: Path, mount: Path) -> dict[str, str]:
   # those paths move on every version bump — resolving python3 from PATH here
   # bakes a path that silently stops existing.
   python = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else (shutil.which("python3") or "/usr/bin/python3")
+  profile = f"--profile {PROFILE} " if PROFILE else ""
+  label = f" ({PROFILE})" if PROFILE else ""
   return {
     SERVICE: f"""[Unit]
-Description=Omarchy Google Drive folder sync (rclone bisync)
+Description=Omarchy Google Drive folder sync (rclone bisync){label}
 Documentation=https://rclone.org/bisync/
 
 [Service]
 Type=oneshot
-ExecStart={python} {helper} run --remote {systemd_quote(remote)} --folder {systemd_quote(str(folder))}
+ExecStart={python} {helper} {profile}run --remote {systemd_quote(remote)} --folder {systemd_quote(str(folder))}
 # A first baseline over a large folder can take a while; bisync holds its own
 # lock, and Type=oneshot keeps the timer from starting a second run.
 TimeoutStartSec=7200
@@ -848,8 +914,8 @@ TimeoutStartSec=7200
 Nice=10
 IOSchedulingClass=idle
 """,
-    TIMER: """[Unit]
-Description=Sync the Omarchy Google Drive folder
+    TIMER: f"""[Unit]
+Description=Sync the Omarchy Google Drive folder{label}
 
 [Timer]
 OnBootSec=2min
@@ -857,13 +923,13 @@ OnBootSec=2min
 # next trigger. The interval drop-in overrides this.
 OnUnitInactiveSec=10min
 AccuracySec=30s
-Unit=omarchy-gdrive-sync.service
+Unit={SERVICE}
 
 [Install]
 WantedBy=timers.target
 """,
     BROWSE_SERVICE: f"""[Unit]
-Description=Omarchy Google Drive browse mount (read-only, on demand)
+Description=Omarchy Google Drive browse mount (read-only, on demand){label}
 Documentation=https://rclone.org/commands/rclone_mount/
 
 [Service]
@@ -872,8 +938,8 @@ Documentation=https://rclone.org/commands/rclone_mount/
 # the ExecStop that tears it down.
 Type=oneshot
 RemainAfterExit=yes
-ExecStart={python} {helper} mount --remote {systemd_quote(remote)} --mount {systemd_quote(str(mount))}
-ExecStop={python} {helper} unmount --mount {systemd_quote(str(mount))}
+ExecStart={python} {helper} {profile}mount --remote {systemd_quote(remote)} --mount {systemd_quote(str(mount))}
+ExecStop={python} {helper} {profile}unmount --mount {systemd_quote(str(mount))}
 TimeoutStartSec=180
 
 [Install]
@@ -1127,8 +1193,8 @@ def mount_browse(remote: str, mount_path: Path) -> None:
   remotes, error = configured_remotes(rclone)
   if error:
     raise RuntimeError(error)
-  if remote not in remotes:
-    raise RuntimeError(f"rclone remote '{remote}' is not configured")
+  if base_remote(remote) not in remotes:
+    raise RuntimeError(f"rclone remote '{base_remote(remote)}' is not configured")
 
   mounted, by_rclone, fs_type, alive = mount_info(mount_path)
   if by_rclone and alive:
@@ -1215,6 +1281,9 @@ def bisync_command(rclone: str, remote: str, folder: Path, resync: bool) -> list
 
 
 def bisync_running() -> bool:
+  """A bisync on this source's own workdir. Another source may well be
+  syncing at the same moment, and its lock is not in this directory."""
+  workdir = os.fsencode(str(WORKDIR))
   for entry in Path("/proc").iterdir():
     if not entry.name.isdigit():
       continue
@@ -1222,7 +1291,7 @@ def bisync_running() -> bool:
       argv = (entry / "cmdline").read_bytes().split(b"\0")
     except OSError:
       continue
-    if len(argv) >= 2 and argv[0].endswith(b"rclone") and argv[1] == b"bisync":
+    if len(argv) >= 2 and argv[0].endswith(b"rclone") and argv[1] == b"bisync" and workdir in argv:
       return True
   return False
 
@@ -1248,6 +1317,18 @@ NETWORK_HINTS = (
   "i/o timeout", "could not connect", "temporary failure in name resolution",
   "tls handshake timeout", "connection reset by peer",
 )
+
+
+DENIED = re.compile(r"insufficient\w*Permissions|sufficient permissions", re.I)
+
+
+def drive_refused(since: float) -> bool:
+  """Drive turned down a change in the run that began at `since`. What an
+  account may edit is Google's to decide, per Shared Drive and per folder, and
+  rclone cannot ask beforehand; the refusal in its log is how it shows."""
+  start = time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(since))
+  return any(line[:19] >= start and " ERROR " in line and DENIED.search(line)
+             for line in ANSI.sub("", tail_bytes(LOG_PATH, LOG_TAIL_BYTES)).splitlines())
 
 
 def looks_offline(message: str) -> bool:
@@ -1278,8 +1359,8 @@ def do_run(remote_value: str, folder_value: str, force_resync: bool) -> int:
     return 1
 
   remotes, error = configured_remotes(rclone)
-  if error or remote not in remotes:
-    patch_state(lastResult="error", lastError=error or f"rclone remote '{remote}' is not configured")
+  if error or base_remote(remote) not in remotes:
+    patch_state(lastResult="error", lastError=error or f"rclone remote '{base_remote(remote)}' is not configured")
     return 1
 
   mounted, _, fs_type, _ = mount_info(folder)
@@ -1325,6 +1406,8 @@ def do_run(remote_value: str, folder_value: str, force_resync: bool) -> int:
   if not ok and not detail:
     detail = clean_text(ANSI.sub("", tail_bytes(LOG_PATH, 4000)))
   offline = not ok and looks_offline(detail)
+  if not ok and not offline and drive_refused(started):
+    message = "Drive refused a change: you can't edit everything here. Your local copy is kept; see sync.log."
 
   patch_state(
     running=False,
@@ -1450,7 +1533,7 @@ def status_payload(remote_value: str, folder_value: str, mount_value: str,
     return payload
 
   remotes, config_error = configured_remotes(rclone)
-  payload["authenticated"] = remote in remotes
+  payload["authenticated"] = base_remote(remote) in remotes
   # A folder, remote or mount changed in the bar settings has to reach the
   # timer too, or the unit keeps syncing the old path forever. Only repair
   # units that are already installed: a status poll must not create them for
@@ -1532,6 +1615,10 @@ def error_payload(command: str, message: str) -> dict[str, Any]:
   folder path must not make the panel claim rclone is missing."""
   if command == "folders":
     return {"ok": False, "folders": [], "lastError": message}
+  if command == "sources":
+    return {"ok": False, "sources": [], "lastError": message}
+  if command == "shared":
+    return {"ok": False, "drives": [], "lastError": message}
   return {
     "ok": False,
     "installed": rclone_bin() is not None,
@@ -1810,6 +1897,233 @@ def cleanup_locked(remote: str, folder: Path, rclone: str, only: list[str]) -> i
   return 0
 
 
+# ---------------------------------------------------------------- sources
+
+def parse_accounts(text: str) -> tuple[list[dict[str, str]], list[str]]:
+  """The `accounts` setting: `Name = remote` entries separated by `;`, each
+  with an optional `: folder` after the remote. Returns (accounts, problems);
+  an entry that cannot be used is reported, never guessed at."""
+  accounts: list[dict[str, str]] = []
+  problems: list[str] = []
+  for entry in (text or "").split(";"):
+    if not entry.strip():
+      continue
+    name, equals, rest = entry.partition("=")
+    remote, _, folder = rest.partition(":")
+    name, remote, folder = name.strip(), remote.strip(), folder.strip()
+    if not equals or not valid_drive_name(name) or not REMOTE_RE.fullmatch(remote):
+      problems.append(f"Account not understood: {clean_text(entry, 60)!r} (write Name=remote)")
+      continue
+    if len(accounts) == MAX_ACCOUNTS:
+      problems.append(f"Only the first {MAX_ACCOUNTS} extra accounts are used")
+      break
+    accounts.append({"name": name, "remote": remote, "folder": folder})
+  return accounts, problems
+
+
+def load_shared() -> list[dict[str, Any]]:
+  """Every Shared Drive that was ever added, with the folder it was given.
+  Removed ones stay listed as disabled, so adding one again finds its files."""
+  data = read_json(SHARED_PATH, {})
+  rows = data.get("drives") if isinstance(data, dict) else None
+  kept: list[dict[str, Any]] = []
+  for row in rows if isinstance(rows, list) else []:
+    if not isinstance(row, dict):
+      continue
+    fields = {key: row.get(key) for key in ("account", "id", "name", "folder", "mount")}
+    if not all(isinstance(value, str) for value in fields.values()):
+      continue
+    if not REMOTE_RE.fullmatch(fields["account"]) or not DRIVE_ID_RE.fullmatch(fields["id"]):
+      continue
+    kept.append({**fields, "enabled": row.get("enabled") is True})
+  return kept
+
+
+def folders_clash(one: Path, other: Path) -> bool:
+  return one == other or one in other.parents or other in one.parents
+
+
+def list_sources(remote_value: str, folder_value: str, mount_value: str, name: str,
+                 accounts_value: str) -> tuple[list[dict[str, str]], list[str]]:
+  """Everything the widget syncs: the first account, the other accounts, and
+  the Shared Drives added under each. No two may share or contain each
+  other's folders: one source's sync or cleanup would then act on files that
+  belong to the other."""
+  remote = normalize_remote(remote_value)
+  folder = normalize_path(folder_value, "~/Google Drive")
+  mount = normalize_path(mount_value, "~/GDrive-Browse")
+  accounts, problems = parse_accounts(accounts_value)
+  first_name = name.strip() if valid_drive_name(name) else ("Google Drive" if not accounts else remote)
+  sources = [{"profile": "", "account": remote, "name": first_name, "remote": remote,
+              "folder": str(folder), "mount": str(mount), "kind": "account"}]
+  used = [folder, mount]
+  if folders_clash(folder, mount):
+    problems.append("The synced folder and the browse folder overlap")
+
+  def add(entry: dict[str, str], folder_text: str, mount_text: str) -> None:
+    label = entry["name"]
+    if any(source["remote"] == entry["remote"] for source in sources):
+      problems.append(f"{label}: this Drive is already in the list")
+      return
+    try:
+      paths = [normalize_path(folder_text, folder_text), normalize_path(mount_text, mount_text)]
+    except ValueError as error:
+      problems.append(f"{label}: {error}")
+      return
+    if folders_clash(*paths) or any(folders_clash(path, taken) for path in paths for taken in used):
+      problems.append(f"{label}: its folder overlaps another Drive's folder")
+      return
+    used.extend(paths)
+    sources.append({**entry, "profile": profile_key(entry["remote"]),
+                    "folder": str(paths[0]), "mount": str(paths[1])})
+
+  shared = [row for row in load_shared() if row["enabled"]][:MAX_SHARED_ADDED]
+
+  def add_shared(account: str) -> None:
+    for row in shared:
+      if row["account"] == account:
+        add({"account": account, "name": row["name"], "remote": shared_remote(account, row["id"]), "kind": "shared"},
+            row["folder"], row["mount"])
+
+  add_shared(remote)
+  for account in accounts:
+    before = len(sources)
+    add({"account": account["remote"], "name": account["name"], "remote": account["remote"], "kind": "account"},
+        account["folder"] or f"~/Google Drive {account['name']}", f"~/GDrive-Browse {account['name']}")
+    if len(sources) > before:
+      add_shared(account["remote"])
+  return sources, problems
+
+
+def retire_units(wanted: set[str]) -> list[str]:
+  """Stop and remove the units of sources that are no longer configured. A
+  timer left behind would keep syncing an account the user took out. Files on
+  disk and the selection stay."""
+  retired: list[str] = []
+  try:
+    present = sorted(entry.name for entry in os.scandir(UNIT_DIR))
+  except OSError:
+    return retired
+  profiles = set()
+  for unit in present:
+    match = re.fullmatch(r"omarchy-gdrive-(?:sync|browse)-(.+)\.(?:service|timer)", unit)
+    if match and PROFILE_RE.fullmatch(match.group(1)):
+      profiles.add(match.group(1))
+  for profile in sorted(profiles - wanted):
+    service, browse, timer = unit_names(profile)
+    # Not the sync service: a run in progress finishes rather than leaving a
+    # half-written tree. Nothing starts it again.
+    units = [unit for unit in (timer, browse) if unit in present]
+    code, _, _ = run(["systemctl", "--user", "disable", "--now", *units], timeout=60) if units else (0, "", "")
+    if code != 0:
+      continue   # still running: keep the files, so the next pass tries again
+    for path in (UNIT_DIR / f"{timer}.d" / "interval.conf", UNIT_DIR / service, UNIT_DIR / browse, UNIT_DIR / timer):
+      try:
+        path.unlink()
+      except OSError:
+        pass
+    try:
+      (UNIT_DIR / f"{timer}.d").rmdir()
+    except OSError:
+      pass
+    retired.append(profile)
+  if retired:
+    run(["systemctl", "--user", "daemon-reload"], timeout=30)
+  return retired
+
+
+def cmd_sources(args: argparse.Namespace) -> None:
+  sources, problems = list_sources(args.remote, args.folder, args.mount, args.name, args.accounts)
+  # A list with a mistake in it says nothing sure about what was removed.
+  if args.apply and not problems:
+    retire_units({source["profile"] for source in sources})
+  print(json.dumps({"ok": True, "sources": sources, "lastError": " · ".join(problems)}))
+
+
+def shared_drives(rclone: str, remote: str) -> tuple[list[dict[str, str]], str]:
+  """The Shared Drives this account can open, streamed under the same caps as
+  a folder listing. A personal account has none, and rclone says `[]`."""
+  drives: dict[str, str] = {}
+  try:
+    with Child([rclone, "backend", "drives", f"{remote}:"], timeout=60, max_stdout=MAX_LIST_BYTES) as child:
+      try:
+        for row in iter_json_array(child.chunks(), max_entries=MAX_SHARED_DRIVES):
+          drive_id = row.get("id") if isinstance(row, dict) else None
+          if isinstance(drive_id, str) and DRIVE_ID_RE.fullmatch(drive_id):
+            name = row.get("name")
+            drives[drive_id] = name if valid_drive_name(name) else f"Shared Drive {drive_id[-6:]}"
+      except ListingUnreadable:
+        return [], clean_text(child.failure() or "rclone returned an unreadable Shared Drive list")
+      if child.returncode != 0:
+        return [], clean_text(child.stderr_text() or "Could not list Shared Drives")
+  except ListingTooLarge:
+    return [], f"This account has more than {MAX_SHARED_DRIVES} Shared Drives; the widget can't list them"
+  except ChildTimeout:
+    return [], "Listing Shared Drives timed out"
+  except ChildOutputTooLarge:
+    return [], "The Shared Drive listing is too large to show"
+  except OSError as error:
+    return [], clean_text(str(error))
+  return [{"id": key, "name": drives[key]} for key in sorted(drives, key=lambda key: (drives[key].casefold(), key))], ""
+
+
+def shared_payload(remote_value: str) -> dict[str, Any]:
+  remote = normalize_remote(remote_value)
+  rclone = rclone_bin()
+  if not rclone:
+    return {"ok": False, "drives": [], "lastError": "rclone is not installed"}
+  listed, error = shared_drives(rclone, remote)
+  if error:
+    return {"ok": False, "drives": [], "lastError": error}
+  added = {row["id"]: row for row in load_shared() if row["account"] == remote and row["enabled"]}
+  rows = [{**drive, "added": drive["id"] in added, "missing": False} for drive in listed]
+  known = {drive["id"] for drive in listed}
+  # Added, but no longer offered by Google: still shown, so it can be removed.
+  rows += [{"id": key, "name": row["name"], "added": True, "missing": True}
+           for key, row in added.items() if key not in known]
+  return {"ok": True, "drives": rows, "lastError": ""}
+
+
+def cmd_shared_select(args: argparse.Namespace) -> None:
+  """Add a Shared Drive as a source of its own, or take it out again. Adding
+  downloads nothing: its folders are picked, or it is browsed, afterwards."""
+  remote = normalize_remote(args.remote)
+  if not REMOTE_RE.fullmatch(remote):
+    raise ValueError("Shared Drives are added from their account")
+  drive_id = args.add or args.remove
+  if not DRIVE_ID_RE.fullmatch(drive_id):
+    raise ValueError("Not a Shared Drive ID")
+  with open_lock_file(SHARED_LOCK_PATH) as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    rows = load_shared()
+    row = next((row for row in rows if row["account"] == remote and row["id"] == drive_id), None)
+    if args.remove:
+      if row:
+        row["enabled"] = False
+    else:
+      if sum(1 for other in rows if other["enabled"] and other is not row) >= MAX_SHARED_ADDED:
+        raise ValueError(f"At most {MAX_SHARED_ADDED} Shared Drives can be added")
+      if row is None:
+        name = args.name if valid_drive_name(args.name) else f"Shared Drive {drive_id[-6:]}"
+        folder = normalize_path(args.folder, "~/Google Drive")
+        mount = normalize_path(args.mount, "~/GDrive-Browse")
+        taken = {other["folder"] for other in rows}
+        # Next to the account's own folder, never inside it. Two drives may
+        # carry one name, and a folder that is already there is not ours.
+        for leaf in (name, f"{name[:80]} ({drive_id[-6:]})"):
+          target = folder.with_name(folder.name + " Shared") / leaf
+          if str(target) not in taken and not os.path.lexists(target):
+            break
+        else:
+          raise RuntimeError(f"{target} already exists; move it away first")
+        row = {"account": remote, "id": drive_id, "name": name, "folder": str(target),
+               "mount": str(mount.with_name(mount.name + " Shared") / leaf)}
+        rows.append(row)
+      row["enabled"] = True
+    write_json(SHARED_PATH, {"drives": rows})
+  print(json.dumps({"ok": True, "folder": row["folder"] if row else ""}))
+
+
 def write_timer_interval(minutes: int) -> bool:
   """Override the shipped cadence with a drop-in, leaving the unit itself
   alone. Returns True only when the drop-in actually changed, so a status poll
@@ -1895,6 +2209,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
 
 def parser() -> argparse.ArgumentParser:
   result = argparse.ArgumentParser(description=__doc__)
+  result.add_argument("--profile", default="", help="act on one of the added sources (see `sources`)")
   commands = result.add_subparsers(dest="command", required=True)
 
   status = commands.add_parser("status")
@@ -1915,6 +2230,28 @@ def parser() -> argparse.ArgumentParser:
   select.add_argument("--set", action="append", default=None)
   select.add_argument("--root-files", dest="root_files", action="store_true", default=None)
   select.add_argument("--no-root-files", dest="root_files", action="store_false", default=None)
+
+  sources = commands.add_parser("sources")
+  sources.add_argument("--remote", default="gdrive")
+  sources.add_argument("--folder", default="~/Google Drive")
+  sources.add_argument("--mount", default="~/GDrive-Browse")
+  sources.add_argument("--name", default="")
+  sources.add_argument("--accounts", default="")
+  # Only the widget knows the whole configuration, so only it may ask for
+  # units of sources that are gone from it to be removed.
+  sources.add_argument("--apply", action="store_true")
+
+  shared = commands.add_parser("shared")
+  shared.add_argument("--remote", default="gdrive")
+
+  shared_select = commands.add_parser("shared-select")
+  shared_group = shared_select.add_mutually_exclusive_group(required=True)
+  shared_group.add_argument("--add", default="")
+  shared_group.add_argument("--remove", default="")
+  shared_select.add_argument("--name", default="")
+  shared_select.add_argument("--remote", default="gdrive")
+  shared_select.add_argument("--folder", default="~/Google Drive")
+  shared_select.add_argument("--mount", default="~/GDrive-Browse")
 
   sync = commands.add_parser("sync")
   sync.add_argument("--resync", action="store_true")
@@ -1966,11 +2303,19 @@ def main() -> int:
   for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(signum, _on_signal)
   try:
+    if args.profile:
+      use_profile(args.profile)
     ensure_state_dir()
     if args.command == "status":
       print(json.dumps(status_payload(args.remote, args.folder, args.mount, args.interval)))
     elif args.command == "folders":
       print(json.dumps(folders_payload(args.remote, args.folder)))
+    elif args.command == "sources":
+      cmd_sources(args)
+    elif args.command == "shared":
+      print(json.dumps(shared_payload(args.remote)))
+    elif args.command == "shared-select":
+      cmd_shared_select(args)
     elif args.command == "select":
       cmd_select(args)
     elif args.command == "sync":
@@ -1992,7 +2337,7 @@ def main() -> int:
     elif args.command == "timer":
       cmd_timer(args)
   except (OSError, RuntimeError, ValueError) as error:
-    if args.command in ("status", "folders"):
+    if args.command in ("status", "folders", "sources", "shared"):
       print(json.dumps(error_payload(args.command, clean_text(str(error)))))
       return 0
     print(clean_text(str(error)), file=sys.stderr)

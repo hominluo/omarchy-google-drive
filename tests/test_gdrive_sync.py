@@ -1187,6 +1187,245 @@ class BrowseToggleTests(TempDirCase):
     self.assertIn("did not come up", str(caught.exception))
 
 
+class SourcesCase(TempDirCase):
+  """Several accounts and Shared Drives, against a private state and unit
+  directory; every module global use_profile() moves is put back."""
+
+  def setUp(self):
+    super().setUp()
+    self.home = self.tmp / "home"
+    self.home.mkdir()
+    self.base = self.tmp / "state"
+    self.units = self.tmp / "units"
+    self.units.mkdir()
+    for patch in (
+      mock.patch.object(mod.Path, "home", return_value=self.home),
+      mock.patch.dict(os.environ, {"HOME": str(self.home)}),
+      mock.patch.object(mod, "BASE_STATE_DIR", self.base),
+      mock.patch.object(mod, "SHARED_PATH", self.base / "shared-drives.json"),
+      mock.patch.object(mod, "SHARED_LOCK_PATH", self.base / "shared-drives.lock"),
+      mock.patch.object(mod, "UNIT_DIR", self.units),
+    ):
+      patch.start()
+      self.addCleanup(patch.stop)
+    names = ("PROFILE", "STATE_DIR", "SELECTION_PATH", "FILTERS_PATH", "STATE_PATH", "CACHE_PATH", "LOG_PATH",
+             "MOUNT_LOG_PATH", "WORKDIR", "LOCK_PATH", "SERVICE", "BROWSE_SERVICE", "TIMER")
+    before = {name: getattr(mod, name) for name in names}
+    self.addCleanup(lambda: [setattr(mod, name, value) for name, value in before.items()])
+
+  def sources(self, accounts="", folder="~/Google Drive", name=""):
+    return mod.list_sources("gdrive", folder, "~/GDrive-Browse", name, accounts)
+
+  def select(self, **kwargs):
+    args = Namespace(remote="gdrive", folder="~/Google Drive", mount="~/GDrive-Browse", add="", remove="", name="")
+    vars(args).update(kwargs)
+    with contextlib.redirect_stdout(io.StringIO()):
+      mod.cmd_shared_select(args)
+
+
+class SourcesTests(SourcesCase):
+  def test_one_account_is_the_first_source_with_the_old_paths_and_units(self):
+    sources, problems = self.sources()
+    self.assertEqual(problems, [])
+    self.assertEqual([(s["profile"], s["remote"], s["name"]) for s in sources], [("", "gdrive", "Google Drive")])
+    mod.use_profile("")
+    self.assertEqual((mod.SERVICE, mod.TIMER, mod.BROWSE_SERVICE),
+                     ("omarchy-gdrive-sync.service", "omarchy-gdrive-sync.timer", "omarchy-gdrive-browse.service"))
+    self.assertEqual(mod.SELECTION_PATH, self.base / "selection.json")
+
+  def test_accounts_get_their_own_folder_state_and_units(self):
+    sources, problems = self.sources("Work = work ; Company B=co.b:~/CoB;", name="Personal")
+    self.assertEqual(problems, [])
+    self.assertEqual([s["name"] for s in sources], ["Personal", "Work", "Company B"])
+    self.assertEqual([s["folder"] for s in sources],
+                     [str(self.home / leaf) for leaf in ("Google Drive", "Google Drive Work", "CoB")])
+    states = set()
+    for source in sources:
+      mod.use_profile(source["profile"])
+      states |= {mod.SELECTION_PATH, mod.WORKDIR, mod.LOCK_PATH, mod.SERVICE, mod.TIMER, mod.BROWSE_SERVICE}
+    self.assertEqual(len(states), 18)
+
+  def test_remotes_that_read_alike_do_not_share_a_profile(self):
+    keys = {mod.profile_key(remote) for remote in ("my work", "my-work", "my.work", "My_Work")}
+    self.assertEqual(len(keys), 4)
+    for key in keys:
+      self.assertTrue(mod.PROFILE_RE.fullmatch(key))
+
+  def test_overlapping_folders_and_repeated_remotes_are_refused(self):
+    for accounts in ("A=a:~/Google Drive", "A=a:~/Google Drive/inner", "A=a:~/GDrive-Browse/x", "A=gdrive:~/Other",
+                     "A=a:~/One; B=b:~/One/two", "A=a:/etc", "A=a:~"):
+      sources, problems = self.sources(accounts)
+      self.assertEqual(len(problems), 1, accounts)
+      self.assertLess(len(sources), 3, accounts)
+
+  def test_an_entry_that_is_not_understood_is_reported_not_guessed(self):
+    for bad in ("work", "=work", "A=", "A=bad/remote", "A=x,team_drive=0AAAAAAAAA,root_folder_id=", "a/b=work"):
+      sources, problems = self.sources(bad)
+      self.assertEqual((len(sources), len(problems)), (1, 1), bad)
+
+  def test_a_profile_name_cannot_leave_the_state_directory(self):
+    for bad in ("../x", "work", "a/b-0123456789", "-0123456789", "work-0123456789\n"):
+      with self.assertRaises(ValueError):
+        mod.use_profile(bad)
+
+  def test_an_added_source_starts_with_nothing_selected(self):
+    mod.use_profile("")
+    self.assertTrue(mod.load_selection()["rootFiles"])
+    mod.use_profile(mod.profile_key("work"))
+    self.assertEqual(mod.load_selection(), {"folders": [], "rootFiles": False})
+
+  def test_units_carry_the_profile_and_the_first_sources_do_not(self):
+    folder, mount = self.home / "F", self.home / "M"
+    mod.use_profile("")
+    self.assertNotIn("--profile", "".join(mod.unit_sources("gdrive", folder, mount).values()))
+    key = mod.profile_key("work")
+    mod.use_profile(key)
+    units = mod.unit_sources("work", folder, mount)
+    self.assertIn(f"--profile {key} run --remote", units[f"omarchy-gdrive-sync-{key}.service"])
+    self.assertIn(f"Unit=omarchy-gdrive-sync-{key}.service", units[f"omarchy-gdrive-sync-{key}.timer"])
+    self.assertIn(f"--profile {key} unmount", units[f"omarchy-gdrive-browse-{key}.service"])
+
+  def test_only_a_bisync_on_the_same_workdir_counts_as_running(self):
+    mod.use_profile("")
+    proc = self.tmp / "proc" / "42"
+    proc.mkdir(parents=True)
+    argv = ["/usr/bin/rclone", "bisync", "a:", "/b", "--workdir", str(mod.WORKDIR)]
+    (proc / "cmdline").write_bytes(b"\0".join(arg.encode() for arg in argv) + b"\0")
+    real = mod.Path
+    with mock.patch.object(mod, "Path", side_effect=lambda value: real(self.tmp / "proc") if value == "/proc" else real(value)):
+      self.assertTrue(mod.bisync_running())
+      mod.use_profile(mod.profile_key("work"))
+      self.assertFalse(mod.bisync_running())
+
+
+class RetireUnitsTests(SourcesCase):
+  def install(self, remote):
+    key = mod.profile_key(remote)
+    for unit in mod.unit_names(key):
+      (self.units / unit).write_text("[Unit]\n")
+    drop_in = self.units / f"{mod.unit_names(key)[2]}.d"
+    drop_in.mkdir()
+    (drop_in / "interval.conf").write_text("x")
+    return key
+
+  def apply(self, accounts, code=0):
+    calls = []
+    def run(command, **_):
+      calls.append(command)
+      return code, "", ""
+    args = Namespace(remote="gdrive", folder="~/Google Drive", mount="~/GDrive-Browse", name="", accounts=accounts, apply=True)
+    with mock.patch.object(mod, "run", side_effect=run), contextlib.redirect_stdout(io.StringIO()):
+      mod.cmd_sources(args)
+    return calls
+
+  def test_a_removed_account_stops_syncing_and_the_others_stay(self):
+    for unit in mod.unit_names(""):
+      (self.units / unit).write_text("[Unit]\n")
+    (self.units / "omarchy-gdrive-sync-mine.timer").write_text("not ours")
+    work, home = self.install("work"), self.install("home")
+    calls = self.apply("Home=home")
+    self.assertEqual(calls[0], ["systemctl", "--user", "disable", "--now",
+                                f"omarchy-gdrive-sync-{work}.timer", f"omarchy-gdrive-browse-{work}.service"])
+    left = {entry.name for entry in self.units.iterdir()}
+    self.assertEqual(left, {*mod.unit_names(""), *mod.unit_names(home), f"{mod.unit_names(home)[2]}.d",
+                            "omarchy-gdrive-sync-mine.timer"})
+
+  def test_a_mistake_in_the_setting_retires_nothing(self):
+    self.install("work")
+    self.assertEqual(self.apply("Work work"), [])
+
+  def test_a_unit_that_will_not_stop_is_kept_for_the_next_pass(self):
+    key = self.install("work")
+    self.apply("", code=1)
+    self.assertTrue((self.units / mod.unit_names(key)[2]).exists())
+
+
+class SharedDriveTests(SourcesCase):
+  ID = "0ABCdef_-12345678"
+
+  def rclone(self, body):
+    script = self.tmp / "rclone"
+    script.write_text("#!/usr/bin/python3\nimport sys\n" + body)
+    script.chmod(0o755)
+    return str(script)
+
+  def test_the_list_is_validated_and_sorted(self):
+    fake = self.rclone(
+      "assert sys.argv[1:] == ['backend', 'drives', 'work:']\n"
+      "print('[{\"id\":\"0AAAAAAAAAAA\",\"name\":\"zeta\"},{\"id\":\"0BBBBBBBBBBB\",\"name\":\"Alpha\"},'"
+      "'{\"id\":\"x,y=:\",\"name\":\"bad id\"},{\"id\":\"0CCCCCabcdef\",\"name\":\"a/b\"}]')\n")
+    drives, error = mod.shared_drives(fake, "work")
+    self.assertEqual(error, "")
+    self.assertEqual([d["name"] for d in drives], ["Alpha", "Shared Drive abcdef", "zeta"])
+
+  def test_none_and_failure_are_told_apart(self):
+    self.assertEqual(mod.shared_drives(self.rclone("print('[]')\n"), "gdrive"), ([], ""))
+    drives, error = mod.shared_drives(self.rclone("sys.stderr.write('no token'); sys.exit(1)\n"), "gdrive")
+    self.assertEqual(drives, [])
+    self.assertIn("no token", error)
+
+  def test_adding_one_makes_a_source_and_removing_it_keeps_its_folder(self):
+    self.select(add=self.ID, name="Marketing")
+    source = self.sources()[0][1]
+    self.assertEqual(source["remote"], f"gdrive,team_drive={self.ID},root_folder_id=")
+    self.assertEqual(source["folder"], str(self.home / "Google Drive Shared" / "Marketing"))
+    self.assertEqual((source["kind"], source["account"]), ("shared", "gdrive"))
+    self.assertEqual(mod.normalize_remote(source["remote"] + ":"), source["remote"])
+    os.makedirs(source["folder"])
+    self.select(remove=self.ID)
+    self.assertEqual(len(self.sources()[0]), 1)
+    self.select(add=self.ID, name="Renamed in Drive")
+    self.assertEqual(self.sources()[0][1], source)
+
+  def test_two_drives_with_one_name_get_two_folders(self):
+    self.select(add=self.ID, name="Team")
+    self.select(add="0ZZZZZZZZabcdef", name="Team")
+    folders = {s["folder"] for s in self.sources()[0]}
+    self.assertEqual(len(folders), 3)
+
+  def test_a_folder_that_is_already_there_is_not_taken_over(self):
+    (self.home / "Google Drive Shared" / "Team").mkdir(parents=True)
+    self.select(add=self.ID, name="Team")
+    self.assertTrue(self.sources()[0][1]["folder"].endswith("Team (345678)"))
+
+  def test_an_accounts_shared_drives_go_with_the_account(self):
+    self.select(add=self.ID, name="Team", remote="work", folder="~/Google Drive Work", mount="~/GDrive-Browse Work")
+    self.assertEqual(len(self.sources()[0]), 1)
+    self.assertEqual([s["name"] for s in self.sources("Work=work")[0]], ["gdrive", "Work", "Team"])
+
+  def test_bad_ids_and_nested_shared_drives_are_refused(self):
+    for bad in ("x", "0AAAA,scope=drive", "../../etc", "0AAAAAAAA:"):
+      with self.assertRaises(ValueError):
+        self.select(add=bad)
+    with self.assertRaises(ValueError):
+      self.select(add=self.ID, remote=mod.shared_remote("gdrive", self.ID))
+    for bad in ("gdrive,team_drive=0AAAAAAAAA", "gdrive,token=x", "gdrive,team_drive=0AAAAAAAAA,root_folder_id=,token=x"):
+      with self.assertRaises(ValueError):
+        mod.normalize_remote(bad)
+
+  def test_an_added_drive_google_no_longer_lists_can_still_be_removed(self):
+    self.select(add=self.ID, name="Team")
+    with mock.patch.object(mod, "rclone_bin", return_value=self.rclone("print('[]')\n")):
+      payload = mod.shared_payload("gdrive")
+    self.assertEqual(payload["drives"], [{"id": self.ID, "name": "Team", "added": True, "missing": True}])
+
+  def test_the_configured_remote_is_the_accounts(self):
+    remote = mod.shared_remote("work", self.ID)
+    self.assertEqual(mod.base_remote(remote), "work")
+    self.assertEqual(mod.base_remote("work"), "work")
+
+  def test_a_refused_upload_is_named_from_this_runs_log_only(self):
+    mod.use_profile("")
+    mod.LOG_PATH.parent.mkdir(parents=True)
+    line = "2026/12/27 10:00:00 ERROR : a.txt: Failed to copy: googleapi: Error 403: x, insufficientFilePermissions\n"
+    mod.LOG_PATH.write_text(line)
+    at = mod.time.mktime((2026, 12, 27, 10, 0, 0, 0, 0, -1))
+    self.assertTrue(mod.drive_refused(at))
+    self.assertFalse(mod.drive_refused(at + 1))
+    mod.LOG_PATH.write_text(line.replace("ERROR", "INFO "))
+    self.assertFalse(mod.drive_refused(at))
+
+
 class QmlWatchdogTests(unittest.TestCase):
   """The panel must not kill work the backend is still allowed to do."""
 
