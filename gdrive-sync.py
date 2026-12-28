@@ -57,6 +57,7 @@ TIMER = "omarchy-gdrive-sync.timer"
 BASE_STATE_DIR = STATE_DIR
 SHARED_PATH = BASE_STATE_DIR / "shared-drives.json"
 SHARED_LOCK_PATH = BASE_STATE_DIR / "shared-drives.lock"
+RETIRING_PATH = BASE_STATE_DIR / "retiring.json"
 PROFILE = ""
 PROFILE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,23}-[0-9a-f]{10}")
 
@@ -86,6 +87,7 @@ LOG_ROTATE_BYTES = 2 << 20
 LOG_TAIL_BYTES = 16384
 MAX_ACCOUNTS = 12               # accounts beside the first one
 MAX_SHARED_DRIVES = 500         # Shared Drives one account may list
+RETIRE_AFTER_SECONDS = 60       # how long a source is gone from the list before it is stopped
 MAX_SHARED_ADDED = 64           # …and how many of them can be added at once
 MAX_WALK_ENTRIES = 100_000
 MAX_WALK_SECONDS = 2.0
@@ -1995,21 +1997,32 @@ def list_sources(remote_value: str, folder_value: str, mount_value: str, name: s
   return sources, problems
 
 
-def retire_units(wanted: set[str]) -> list[str]:
+def retire_units(wanted: set[str]) -> int:
   """Stop and remove the units of sources that are no longer configured. A
   timer left behind would keep syncing an account the user took out. Files on
-  disk and the selection stay."""
+  disk and the selection stay.
+
+  Not on first sight: the bar can ask before it has its settings, or while
+  they are being edited, and stopping a source also forgets that its automatic
+  sync was on. One that is still missing a minute later is meant. Returns how
+  many are waiting for that."""
   retired: list[str] = []
   try:
     present = sorted(entry.name for entry in os.scandir(UNIT_DIR))
   except OSError:
-    return retired
+    return 0
   profiles = set()
   for unit in present:
     match = re.fullmatch(r"omarchy-gdrive-(?:sync|browse)-(.+)\.(?:service|timer)", unit)
     if match and PROFILE_RE.fullmatch(match.group(1)):
       profiles.add(match.group(1))
-  for profile in sorted(profiles - wanted):
+  seen = read_json(RETIRING_PATH, {})
+  seen = seen if isinstance(seen, dict) else {}
+  now = int(time.time())
+  waiting = {profile: min(clamp_int(seen.get(profile)) or now, now) for profile in sorted(profiles - wanted)}
+  for profile, since in list(waiting.items()):
+    if now - since < RETIRE_AFTER_SECONDS:
+      continue
     service, browse, timer = unit_names(profile)
     # Not the sync service: a run in progress finishes rather than leaving a
     # half-written tree. Nothing starts it again.
@@ -2027,17 +2040,21 @@ def retire_units(wanted: set[str]) -> list[str]:
     except OSError:
       pass
     retired.append(profile)
+    del waiting[profile]
   if retired:
     run(["systemctl", "--user", "daemon-reload"], timeout=30)
-  return retired
+  if waiting != seen:
+    write_json(RETIRING_PATH, waiting)
+  return len(waiting)
 
 
 def cmd_sources(args: argparse.Namespace) -> None:
   sources, problems = list_sources(args.remote, args.folder, args.mount, args.name, args.accounts)
   # A list with a mistake in it says nothing sure about what was removed.
+  retiring = 0
   if args.apply and not problems:
-    retire_units({source["profile"] for source in sources})
-  print(json.dumps({"ok": True, "sources": sources, "lastError": " · ".join(problems)}))
+    retiring = retire_units({source["profile"] for source in sources})
+  print(json.dumps({"ok": True, "sources": sources, "retiring": retiring, "lastError": " · ".join(problems)}))
 
 
 def shared_drives(rclone: str, remote: str) -> tuple[list[dict[str, str]], str]:

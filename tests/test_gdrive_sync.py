@@ -1204,6 +1204,7 @@ class SourcesCase(TempDirCase):
       mock.patch.object(mod, "BASE_STATE_DIR", self.base),
       mock.patch.object(mod, "SHARED_PATH", self.base / "shared-drives.json"),
       mock.patch.object(mod, "SHARED_LOCK_PATH", self.base / "shared-drives.lock"),
+      mock.patch.object(mod, "RETIRING_PATH", self.base / "retiring.json"),
       mock.patch.object(mod, "UNIT_DIR", self.units),
     ):
       patch.start()
@@ -1308,6 +1309,12 @@ class RetireUnitsTests(SourcesCase):
     (drop_in / "interval.conf").write_text("x")
     return key
 
+  def later(self, accounts, code=0):
+    """The list asked for once, and again after the grace period."""
+    self.assertEqual(self.apply(accounts), [])
+    with mock.patch.object(mod.time, "time", return_value=mod.time.time() + mod.RETIRE_AFTER_SECONDS):
+      return self.apply(accounts, code)
+
   def apply(self, accounts, code=0):
     calls = []
     def run(command, **_):
@@ -1323,12 +1330,21 @@ class RetireUnitsTests(SourcesCase):
       (self.units / unit).write_text("[Unit]\n")
     (self.units / "omarchy-gdrive-sync-mine.timer").write_text("not ours")
     work, home = self.install("work"), self.install("home")
-    calls = self.apply("Home=home")
+    calls = self.later("Home=home")
     self.assertEqual(calls[0], ["systemctl", "--user", "disable", "--now",
                                 f"omarchy-gdrive-sync-{work}.timer", f"omarchy-gdrive-browse-{work}.service"])
     left = {entry.name for entry in self.units.iterdir()}
     self.assertEqual(left, {*mod.unit_names(""), *mod.unit_names(home), f"{mod.unit_names(home)[2]}.d",
                             "omarchy-gdrive-sync-mine.timer"})
+
+  def test_a_list_read_before_the_settings_arrive_stops_nothing(self):
+    self.install("work")
+    self.assertEqual(self.apply(""), [])
+    self.assertEqual(self.apply("Work=work"), [])
+    # Back in the list: the clock starts over, it does not add up.
+    self.assertEqual(mod.read_json(mod.RETIRING_PATH, None), {})
+    with mock.patch.object(mod.time, "time", return_value=mod.time.time() + mod.RETIRE_AFTER_SECONDS):
+      self.assertEqual(self.apply(""), [])
 
   def test_a_mistake_in_the_setting_retires_nothing(self):
     self.install("work")
@@ -1336,7 +1352,7 @@ class RetireUnitsTests(SourcesCase):
 
   def test_a_unit_that_will_not_stop_is_kept_for_the_next_pass(self):
     key = self.install("work")
-    self.apply("", code=1)
+    self.later("", code=1)
     self.assertTrue((self.units / mod.unit_names(key)[2]).exists())
 
 
