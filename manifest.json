@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.hominluo.google-drive",
   "name": "Google Drive",
-  "version": "1.0.5",
+  "version": "1.1.0",
   "author": "Homin Luo",
   "license": "MIT",
   "description": "Two-way sync a chosen subset of Google Drive into a real on-disk folder, with an optional on-demand browse mount for everything else.",
@@ -29,7 +29,10 @@
       "folderPath": "~/Google Drive",
       "browseMountPath": "~/GDrive-Browse",
       "syncIntervalMin": 10,
-      "refreshIntervalSec": 30
+      "refreshIntervalSec": 30,
+      "accountName": "",
+      "accounts": "",
+      "folderOrder": "Name"
     },
     "schema": [
       {
@@ -52,6 +55,30 @@
         "label": "Browse mount folder",
         "defaultValue": "~/GDrive-Browse",
         "description": "Read-only on-demand FUSE view of the whole Drive, for reaching what is not synced."
+      },
+      {
+        "key": "accountName",
+        "type": "string",
+        "label": "Account name",
+        "defaultValue": "",
+        "description": "What to call the account above once there is more than one, such as Personal."
+      },
+      {
+        "key": "accounts",
+        "type": "string",
+        "label": "More accounts",
+        "defaultValue": "",
+        "description": "Other rclone Drive remotes, as Name=remote separated by semicolons: Work=work; Company B=companyb:~/Company B. The folder after the colon is optional."
+      },
+      {
+        "key": "folderOrder",
+        "type": "enum",
+        "label": "Folder order",
+        "options": [
+          "Name",
+          "Synced first"
+        ],
+        "defaultValue": "Name"
       },
       {
         "key": "syncIntervalMin",

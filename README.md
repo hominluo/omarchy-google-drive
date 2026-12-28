@@ -19,6 +19,7 @@
   <a href="#install">Install</a> ·
   <a href="#connect-google-drive">Connect Drive</a> ·
   <a href="#the-panel">The panel</a> ·
+  <a href="#more-accounts-and-shared-drives">More accounts</a> ·
   <a href="#settings">Settings</a> ·
   <a href="#how-it-syncs">How it syncs</a> ·
   <a href="#after-a-reboot">After a reboot</a>
@@ -136,6 +137,8 @@ Left click opens it, right click refreshes.
 | `o` | Open the synced folder |
 | `r` | Refresh |
 | `c` | Clean up folders and files you stopped syncing |
+| `f` | Show only the folders you sync, or all of them |
+| `h` / `l`, left / right | Switch between accounts and Shared Drives |
 | Escape | Close |
 
 **Browse all** mounts your whole Drive read-only at `~/GDrive-Browse` without
@@ -151,8 +154,45 @@ is left alone and reported. A file added or edited
 since the check started is kept, and so is a folder holding a link, which Drive
 has no copy of. Cleanup waits while a sync is running.
 
+A long folder list can put the synced ones on top: set `folderOrder` to
+`Synced first`.
+
 Google-native files — Docs, Sheets, Slides — are skipped. They have no real file
 to store; open them in a browser.
+
+## More accounts and Shared Drives
+
+<p align="center">
+  <img src="docs/accounts.png" alt="The panel with two accounts and a Shared Drive: the account tabs, the Shared Drives list, and the synced-only filter" width="720">
+</p>
+
+**Another account** is another rclone remote. Create it as in
+[Connect Google Drive](#connect-google-drive) under a different name, then list
+it as `Name=remote`, separated by semicolons:
+
+```bash
+omarchy bar set io.github.hominluo.google-drive accountName Personal
+omarchy bar set io.github.hominluo.google-drive accounts "Work=work; Company B=companyb:~/Company B"
+```
+
+Each account gets a tab in the panel with its own folders, storage, sync switch
+and browse mount. It syncs into `~/Google Drive <Name>` unless you give a folder
+after the remote. Two accounts can't share a folder, or keep one inside the
+other's.
+
+**Shared Drives** need no setup. If an account can open any, they are listed at
+the bottom of its tab. Tick one and it gets a tab of its own, syncing into
+`~/Google Drive Shared/<Drive name>`. Adding it downloads nothing: pick the
+folders you want there, or only turn on **Browse all** to read it on demand.
+
+- Every account and Shared Drive syncs on its own timer, side by side. The bar
+  icon covers all of them and names the one that needs attention.
+- What you may edit is Google's decision. In a Drive or folder you can only
+  view, changes still come down; a local edit there is refused by Drive, kept
+  on your disk, and reported in the panel.
+- Taking an account out of the setting, or unticking a Shared Drive, stops its
+  timer and browse mount about a minute later. Its files stay on disk. To
+  remove them too, untick its folders and **Clean up** first.
 
 ## Settings
 
@@ -168,6 +208,9 @@ omarchy bar set io.github.hominluo.google-drive syncIntervalMin 10 --json
 | `remoteName` | `gdrive` | rclone remote name, no trailing colon |
 | `folderPath` | `~/Google Drive` | The real on-disk synced folder |
 | `browseMountPath` | `~/GDrive-Browse` | Read-only on-demand view of the whole Drive |
+| `accountName` | — | What to call the first account once there are more |
+| `accounts` | — | [More accounts](#more-accounts-and-shared-drives), as `Name=remote; …` |
+| `folderOrder` | `Name` | `Name`, or `Synced first` |
 | `syncIntervalMin` | `10` | Written to a systemd timer drop-in |
 | `refreshIntervalSec` | `30` | How often the panel re-reads status |
 
@@ -214,8 +257,8 @@ logged out: `sudo loginctl enable-linger "$USER"`.
   asks for no elevated privileges, and never touches rclone's configuration.
   Every command is executed as an argument array, never an interpolated shell
   string.
-- It writes two systemd user units, and only when you first enable sync or the
-  browse mount. They are rewritten whenever the remote, an in-unit path or the
+- It writes two systemd user units and a timer per account or Shared Drive, and
+  only when you first enable sync or the browse mount there. They are rewritten whenever the remote, an in-unit path or the
   sync interval differs from what is on disk, so changing a setting in the bar
   takes effect on the next run. Both are listed under [Uninstall](#uninstall).
 - The interpreter baked into those units is `/usr/bin/python3` on purpose: a
@@ -241,7 +284,7 @@ logged out: `sudo loginctl enable-linger "$USER"`.
   in *this README* that **you** run once: installing `rclone`, optionally
   enabling systemd lingering, and cloning the repo to work on it. The plugin
   itself does none of those. The fourth, service management, is genuinely its
-  own: it writes and enables the two systemd user units above, which is how
+  own: it writes and enables the systemd user units above, which is how
   syncing survives a reboot.
 
 ### Diagnostics
@@ -257,7 +300,12 @@ journalctl --user -u omarchy-gdrive-sync.service -n 50
 tail -40 ~/.local/state/omarchy-gdrive/sync.log   # rclone's own log (rolls to sync.log.1 at 2 MiB)
 cat ~/.local/state/omarchy-gdrive/filters.txt     # your selection, compiled
 jq . ~/.local/state/omarchy-gdrive/state.json     # last run result
+ls ~/.local/state/omarchy-gdrive/profiles         # the same files per added account or Shared Drive
 ```
+
+An added account's units end in its profile name, such as
+`omarchy-gdrive-sync-work-00e13ed7af.timer`, and the backend takes that name as
+`gdrive-sync.py --profile work-00e13ed7af …`.
 
 Prove the boot path without rebooting:
 
@@ -275,10 +323,9 @@ python3 ~/.config/omarchy/plugins/io.github.hominluo.google-drive/gdrive-sync.py
 ### Uninstall
 
 ```bash
-systemctl --user disable --now omarchy-gdrive-sync.timer omarchy-gdrive-browse.service
-rm -f ~/.config/systemd/user/omarchy-gdrive-sync.{service,timer}
-rm -f ~/.config/systemd/user/omarchy-gdrive-browse.service
-rm -rf ~/.config/systemd/user/omarchy-gdrive-sync.timer.d
+cd ~/.config/systemd/user
+systemctl --user disable --now omarchy-gdrive-sync*.timer omarchy-gdrive-browse*.service
+rm -rf omarchy-gdrive-sync*.{service,timer,timer.d} omarchy-gdrive-browse*.service
 systemctl --user daemon-reload
 omarchy plugin remove io.github.hominluo.google-drive
 ```
@@ -308,7 +355,8 @@ fake `rclone`, so nothing touches Drive).
 | `tests/` | filesystem-safety tests for the backend |
 | `BarWidget.qml` | the bar icon and its IPC handlers |
 | `Panel.qml` | the panel: stats, controls, folder picker |
-| `Service.qml` | process plumbing between the panel and the backend |
+| `Service.qml` | process plumbing between the panel and the backend, one per account |
+| `Sources.qml` | the list of accounts and added Shared Drives |
 | `GoogleDriveIcon.qml` | the Drive mark, drawn to Google's geometry in your theme |
 | `Model.js` | parsing and formatting helpers |
 

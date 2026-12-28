@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.0 — 2026-12-27
+
+- **More than one Google account** (#5). List them in the `accounts` setting;
+  each gets a tab in the panel with its own folders, storage, sync switch and
+  browse mount, and they sync side by side. The first account keeps its folder,
+  state and units exactly as they were.
+- **Shared Drives** (#6). An account's Shared Drives are listed in its tab.
+  Ticking one adds it as a tab of its own, where you pick single folders to
+  sync or only browse it read-only. Adding one downloads nothing.
+- **Find what you sync** (#3). `f`, or the button above the list, shows only
+  the synced folders. `folderOrder` can keep them on top instead.
+- A change Drive refuses because you can only view that place is reported as
+  that, instead of as a bare rclone error.
+- A leftover bisync lock is cleared even while another account is syncing.
+
 ## 1.0.5 — 2026-12-22
 
 - **Clean up** no longer takes `rclone check` at its word. A size-only setting
