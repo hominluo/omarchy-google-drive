@@ -60,6 +60,67 @@ function parseFolders(raw) {
   return parsed
 }
 
+function parseShared(raw) {
+  var parsed = parseJson(raw, function () { return { ok: false, drives: [] } }, "Failed to parse the Shared Drive list")
+  parsed.drives = Array.isArray(parsed.drives) ? parsed.drives : []
+  return parsed
+}
+
+function parseSources(raw) {
+  var parsed = parseJson(raw, function () { return { ok: false, sources: [], lastError: "" } }, "Failed to parse the account list")
+  parsed.sources = Array.isArray(parsed.sources) ? parsed.sources : []
+  return parsed
+}
+
+// The rows the panel lists: by name, or with the synced ones first, or the
+// synced ones alone. Goes by what the backend confirmed, so a row does not
+// jump away under the pointer the moment it is ticked.
+function visibleFolders(folders, syncedFirst, onlySynced) {
+  var rows = Array.isArray(folders) ? folders : []
+  var on = rows.filter(function (row) { return row && row.selected === true })
+  if (onlySynced) return on
+  if (!syncedFirst) return rows
+  return on.concat(rows.filter(function (row) { return row && row.selected !== true }))
+}
+
+// One line for the bar over every Drive: a failure first, then a sync in
+// progress, then whatever keeps one from being up to date.
+function overallStatus(drives) {
+  var list = Array.isArray(drives) ? drives : []
+  if (list.length === 0) return "Unavailable"
+  if (list.length === 1) return list[0].statusText
+  var order = [
+    function (d) { return d.lastResult === "error" },
+    function (d) { return d.syncing },
+    // One with nothing picked is idle, not behind.
+    function (d) { return d.statusText !== "Synced" && d.statusText !== "Nothing selected" }
+  ]
+  for (var i = 0; i < order.length; i++) {
+    var hits = list.filter(order[i])
+    if (hits.length > 0) return hits[0].sourceName + ": " + hits[0].statusText
+  }
+  return "Synced"
+}
+
+function anyDrive(drives, key) {
+  return (Array.isArray(drives) ? drives : []).some(function (d) { return d && d[key] === true })
+}
+
+function anyFailed(drives) {
+  return (Array.isArray(drives) ? drives : []).some(function (d) { return d && d.lastResult === "error" })
+}
+
+function sharedMeta(shared) {
+  if (!shared) return ""
+  if (shared.missing) return "No longer available to this account"
+  return shared.added ? "Added · pick its folders in its own tab" : "Not added"
+}
+
+function elide(text, limit) {
+  var value = String(text || "")
+  return value.length > limit ? value.substring(0, limit - 1) + "…" : value
+}
+
 function formatBytes(bytes) {
   var value = Number(bytes || 0)
   if (!isFinite(value) || value <= 0) return "0 B"
@@ -143,6 +204,14 @@ if (typeof module !== "undefined") {
     defaultStatus: defaultStatus,
     parseStatus: parseStatus,
     parseFolders: parseFolders,
+    parseShared: parseShared,
+    parseSources: parseSources,
+    visibleFolders: visibleFolders,
+    overallStatus: overallStatus,
+    anyDrive: anyDrive,
+    anyFailed: anyFailed,
+    sharedMeta: sharedMeta,
+    elide: elide,
     formatBytes: formatBytes,
     relativeTime: relativeTime,
     usageText: usageText,

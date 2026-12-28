@@ -19,10 +19,19 @@ Panel {
   property bool cursorActive: false
 
   readonly property var barIdentity: hostWidget || root
-  readonly property var folderRows: drive.folders
-  readonly property bool driveActive: drive.authenticated && drive.selectedCount > 0
-  readonly property string driveStatus: drive.statusText
-  readonly property bool driveSyncing: drive.syncing
+  property int sharedIndex: 0
+  property bool onlySynced: false
+
+  // The Drive the panel shows. Every other one keeps syncing and polling.
+  readonly property var drives: sources.drives
+  readonly property var drive: sources.current
+  readonly property var folderRows: Model.visibleFolders(drive.folders,
+    String(drive.setting("folderOrder", "Name")) === "Synced first", root.onlySynced)
+  readonly property var sharedRows: drive.sourceKind === "account" ? drive.sharedDrives : []
+  readonly property bool driveActive: Model.anyDrive(drives, "authenticated")
+    && drives.some(function (d) { return d.selectedCount > 0 })
+  readonly property string driveStatus: Model.overallStatus(drives)
+  readonly property bool driveSyncing: Model.anyDrive(drives, "syncing")
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
@@ -31,8 +40,8 @@ Panel {
   readonly property color iconColor: drive.lastResult === "error"
     ? urgent
     : (drive.authenticated ? foreground : dim)
-  readonly property color barIconColor: drive.authenticated
-    ? (drive.lastResult === "error" ? urgent : barForeground)
+  readonly property color barIconColor: Model.anyDrive(drives, "authenticated")
+    ? (Model.anyFailed(drives) ? urgent : barForeground)
     : Qt.darker(barForeground, 1.55)
   readonly property string displayFolder: Model.shortHomePath(drive.folderPath, Quickshell.env("HOME"))
   readonly property string lastSyncText: drive.syncing
@@ -40,8 +49,28 @@ Panel {
     : Model.relativeTime(drive.lastFinishedTs)
 
   function refresh() {
+    sources.reload()
+    for (var i = 0; i < drives.length; i++) drives[i].refresh()
+    drive.refreshFolders()
+    drive.refreshShared()
+  }
+
+  function showDrive(profile) {
+    if (profile === sources.currentProfile) return
+    sources.currentProfile = profile
+    folderIndex = 0
+    sharedIndex = 0
+    focusSection = "header"
+    if (panelFlick) panelFlick.contentY = 0
     drive.refresh()
     drive.refreshFolders()
+    drive.refreshShared()
+  }
+
+  function stepDrive(step) {
+    if (drives.length < 2) return
+    var at = drives.indexOf(drive)
+    showDrive(drives[(at + step + drives.length) % drives.length].profile)
   }
 
   function open() {
@@ -65,6 +94,8 @@ Panel {
 
   function ensureCursor() {
     if (!drive.authenticated) { focusSection = "header"; return }
+    sharedIndex = Math.max(0, Math.min(sharedIndex, root.sharedRows.length - 1))
+    if (focusSection === "shared" && root.sharedRows.length === 0) focusSection = "folders"
     if (root.folderRows.length === 0) {
       if (focusSection === "folders") focusSection = "root"
       folderIndex = 0
@@ -77,7 +108,10 @@ Panel {
   function moveCursor(dx, dy) {
     cursorActive = true
     ensureCursor()
-    if (dy === 0) return
+    if (dy === 0) {
+      stepDrive(dx)
+      return
+    }
     if (focusSection === "header") {
       if (dy > 0) focusSection = "root"
       return
@@ -90,12 +124,27 @@ Panel {
         focusSection = "folders"
         folderIndex = 0
         scrollCursorIntoView()
+      } else if (root.sharedRows.length > 0) {
+        setSharedCursor(0)
       }
+      return
+    }
+    if (focusSection === "shared") {
+      if (dy < 0 && sharedIndex === 0) {
+        if (root.folderRows.length > 0) setFolderCursor(root.folderRows.length - 1)
+        else focusSection = "root"
+        return
+      }
+      setSharedCursor(Math.max(0, Math.min(root.sharedRows.length - 1, sharedIndex + dy)))
       return
     }
     if (focusSection === "folders") {
       if (dy < 0 && folderIndex === 0) {
         focusSection = "root"
+        return
+      }
+      if (dy > 0 && folderIndex === root.folderRows.length - 1 && root.sharedRows.length > 0) {
+        setSharedCursor(0)
         return
       }
       folderIndex = Math.max(0, Math.min(root.folderRows.length - 1, folderIndex + dy))
@@ -108,6 +157,7 @@ Panel {
     if (focusSection === "header") drive.setAutoSync(!drive.autoSyncActive)
     else if (focusSection === "folders") drive.toggleFolder(selectedFolder())
     else if (focusSection === "root") drive.setRootFiles(!drive.rootFiles)
+    else if (focusSection === "shared") drive.toggleShared(root.sharedRows[sharedIndex])
   }
 
   function selectedFolder() {
@@ -120,6 +170,13 @@ Panel {
     focusSection = "folders"
     folderIndex = index
     scrollCursorIntoView()
+  }
+
+  function setSharedCursor(index) {
+    cursorActive = true
+    focusSection = "shared"
+    sharedIndex = index
+    if (sharedColumn && index < sharedColumn.children.length) scrollItemIntoView(sharedColumn.children[index])
   }
 
   function scrollItemIntoView(item) {
@@ -146,14 +203,15 @@ Panel {
 
   onFolderIndexChanged: scrollCursorIntoView()
 
-  Service {
-    id: drive
+  Sources {
+    id: sources
     settings: root.settings
   }
 
+  onFolderRowsChanged: ensureCursor()
+
   Connections {
-    target: drive
-    function onFoldersChanged() { root.ensureCursor() }
+    target: root.drive
     function onAuthenticatedChanged() { root.ensureCursor() }
   }
 
@@ -185,6 +243,7 @@ Panel {
         else if (key === "o") drive.openFolder()
         else if (key === "r") root.refresh()
         else if (key === "c") drive.cleanupStale()
+        else if (key === "f") root.onlySynced = !root.onlySynced
       }
 
       Flickable {
@@ -212,7 +271,7 @@ Panel {
             PanelHero {
               id: hero
               width: parent.width
-              title: "Google Drive"
+              title: root.drives.length > 1 ? Model.elide(drive.sourceName, 28) : "Google Drive"
               meta: drive.authenticated
                 ? Model.folderSummary({
                     selectedCount: drive.selectedCount,
@@ -253,6 +312,41 @@ Panel {
                 }
               }
             }
+          }
+
+          Flow {
+            visible: root.drives.length > 1
+            width: parent.width
+            spacing: Style.space(6)
+
+            Repeater {
+              model: root.drives
+              Button {
+                required property var modelData
+                text: Model.elide(modelData.sourceName, 28)
+                iconText: modelData.lastResult === "error" ? "󰀦"
+                  : (modelData.syncing ? "󰑐" : (modelData.sourceKind === "shared" ? "󰡉" : "󰀄"))
+                iconSpinning: modelData.syncing
+                active: modelData === root.drive
+                foreground: modelData.lastResult === "error" ? root.urgent : root.foreground
+                fontFamily: root.fontFamily
+                fontSize: Style.font.bodySmall
+                bordered: true
+                tooltipText: Model.elide(modelData.sourceName, 60) + " · " + modelData.statusText + "  (← →)"
+                onClicked: root.showDrive(modelData.profile)
+              }
+            }
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            visible: text !== ""
+            width: parent.width
+            text: sources.lastError
+            color: root.urgent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.WordWrap
           }
 
           Text {
@@ -350,10 +444,27 @@ Panel {
             width: parent.width
             spacing: Style.space(8)
 
-            PanelSectionHeader {
-              text: "FOLDERS TO KEEP ON DISK"
-              foreground: root.foreground
-              fontFamily: root.fontFamily
+            RowLayout {
+              width: parent.width
+
+              PanelSectionHeader {
+                Layout.fillWidth: true
+                text: "FOLDERS TO KEEP ON DISK"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+
+              Button {
+                text: root.onlySynced ? "Synced only" : "All folders"
+                iconText: "󰈲"
+                active: root.onlySynced
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                iconSize: Style.font.caption
+                tooltipText: root.onlySynced ? "Show every folder in Drive  (f)" : "Show only the folders you sync  (f)"
+                onClicked: root.onlySynced = !root.onlySynced
+              }
             }
 
             Text {
@@ -361,6 +472,17 @@ Panel {
               visible: drive.foldersLoading && root.folderRows.length === 0
               width: parent.width
               text: "Reading your Drive folders…"
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              horizontalAlignment: Text.AlignHCenter
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              visible: root.onlySynced && root.folderRows.length === 0 && drive.folders.length > 0
+              width: parent.width
+              text: "No folders are synced yet."
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -381,6 +503,37 @@ Panel {
                   required property int index
                   width: folderColumn.width
                   folder: modelData
+                  rowIndex: index
+                }
+              }
+            }
+          }
+
+          Column {
+            visible: drive.authenticated && root.sharedRows.length > 0
+            width: parent.width
+            spacing: Style.space(8)
+
+            PanelSeparator { foreground: root.foreground }
+
+            PanelSectionHeader {
+              text: "SHARED DRIVES"
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+            }
+
+            Column {
+              id: sharedColumn
+              width: parent.width
+              spacing: Style.space(4)
+
+              Repeater {
+                model: root.sharedRows
+                SharedRow {
+                  required property var modelData
+                  required property int index
+                  width: sharedColumn.width
+                  shared: modelData
                   rowIndex: index
                 }
               }
@@ -518,6 +671,80 @@ Panel {
           Layout.fillWidth: true
           text: Model.folderMeta(folderRow.folder)
           color: folderRow.folder && folderRow.folder.stale ? root.urgent : root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+        }
+      }
+    }
+  }
+
+  component SharedRow: CursorSurface {
+    id: sharedRow
+    property var shared: null
+    property int rowIndex: 0
+    readonly property bool added: shared ? shared.added === true : false
+
+    hasCursor: root.cursorActive && root.focusSection === "shared" && root.sharedIndex === rowIndex
+    foreground: root.foreground
+    implicitHeight: sharedContent.implicitHeight + Style.spacing.rowPaddingX
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: drive.busy ? Qt.ArrowCursor : Qt.PointingHandCursor
+      onEntered: { root.cursorActive = true; root.focusSection = "shared"; root.sharedIndex = sharedRow.rowIndex }
+      onClicked: drive.toggleShared(sharedRow.shared)
+    }
+
+    RowLayout {
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(10)
+      spacing: Style.space(8)
+
+      Text {
+        textFormat: Text.PlainText
+        text: sharedRow.added ? "󰄲" : "󰄱"
+        color: sharedRow.added ? root.foreground : root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.icon
+        Layout.preferredWidth: Style.space(20)
+        Layout.alignment: Qt.AlignVCenter
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        text: "󰡉"
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.icon
+        Layout.preferredWidth: Style.space(20)
+        Layout.alignment: Qt.AlignVCenter
+      }
+
+      ColumnLayout {
+        id: sharedContent
+        Layout.fillWidth: true
+        spacing: Style.space(1)
+
+        Text {
+          textFormat: Text.PlainText
+          Layout.fillWidth: true
+          text: sharedRow.shared ? String(sharedRow.shared.name) : ""
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          elide: Text.ElideRight
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          Layout.fillWidth: true
+          text: Model.sharedMeta(sharedRow.shared)
+          color: sharedRow.shared && sharedRow.shared.missing ? root.urgent : root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight

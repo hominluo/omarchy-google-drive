@@ -9,6 +9,15 @@ Item {
 
   property var settings: ({})
 
+  // Which Drive this is: "" for the one in the bar settings, else the profile,
+  // remote and folders `gdrive-sync.py sources` gave it.
+  property string profile: ""
+  property string sourceName: "Google Drive"
+  property string sourceKind: "account"
+  property string sourceRemote: ""
+  property string sourceFolder: ""
+  property string sourceMount: ""
+
   property bool installed: false
   property bool authenticated: false
   property bool syncing: false
@@ -41,6 +50,10 @@ Item {
   property double rootFileBytes: 0
   property double rootLocalBytes: 0
   property int rootLocalCount: 0
+  // Shared Drives this account can open; empty for a personal account.
+  property var sharedDrives: []
+  signal sharedChanged()
+
   property bool foldersLoading: false
   property string foldersError: ""
 
@@ -51,9 +64,9 @@ Item {
   property int _desiredTimer: -1
 
   readonly property string homePath: Quickshell.env("HOME") || ""
-  readonly property string remoteName: String(setting("remoteName", "gdrive")).trim()
-  readonly property string configuredFolder: expandHome(String(setting("folderPath", "~/Google Drive")))
-  readonly property string configuredMount: expandHome(String(setting("browseMountPath", "~/GDrive-Browse")))
+  readonly property string remoteName: profile !== "" ? sourceRemote : String(setting("remoteName", "gdrive")).trim()
+  readonly property string configuredFolder: profile !== "" ? sourceFolder : expandHome(String(setting("folderPath", "~/Google Drive")))
+  readonly property string configuredMount: profile !== "" ? sourceMount : expandHome(String(setting("browseMountPath", "~/GDrive-Browse")))
   readonly property int syncIntervalMin: intSetting("syncIntervalMin", 10, 1, 1440)
   readonly property int refreshIntervalSec: intSetting("refreshIntervalSec", 30, 10, 3600)
   readonly property bool busy: controlProcess.running
@@ -91,7 +104,7 @@ Item {
   }
 
   function baseArgs(command) {
-    return ["python3", helperPath, command]
+    return ["python3", helperPath].concat(profile !== "" ? ["--profile", profile] : [], [command])
   }
 
   // sync/timer/browse write the systemd units, so they need the configured
@@ -127,6 +140,25 @@ Item {
     ])
     foldersProcess.running = true
     foldersWatchdog.restart()
+  }
+
+  function refreshShared() {
+    if (sharedProcess.running || helperPath === "" || !authenticated || sourceKind !== "account") return
+    sharedProcess.command = baseArgs("shared").concat(["--remote", remoteName])
+    sharedProcess.running = true
+    sharedWatchdog.restart()
+  }
+
+  function toggleShared(shared) {
+    if (!shared || busy) return
+    var name = String(shared.name)
+    note(shared.added ? "Removing " + name + "; its files stay on disk…" : "Adding " + name + "…")
+    var args = unitArgs("shared-select").concat([(shared.added ? "--remove=" : "--add=") + String(shared.id)])
+    if (!shared.added) args.push("--name=" + name)
+    runControl(args, function () {
+      root.refreshShared()
+      root.sharedChanged()
+    })
   }
 
   function applyStatus(raw) {
@@ -167,7 +199,10 @@ Item {
 
     if (_desiredBrowse !== -1 && browseMounted === (_desiredBrowse === 1)) _desiredBrowse = -1
     if (_desiredTimer !== -1 && timerEnabled === (_desiredTimer === 1)) _desiredTimer = -1
-    if (authenticated && folders.length === 0 && !foldersLoading) refreshFolders()
+    if (authenticated && folders.length === 0 && !foldersLoading) {
+      refreshFolders()
+      refreshShared()
+    }
   }
 
   function applyFolders(raw) {
@@ -372,6 +407,13 @@ Item {
   }
 
   Timer {
+    id: sharedWatchdog
+    interval: 90000
+    repeat: false
+    onTriggered: if (sharedProcess.running) sharedProcess.running = false
+  }
+
+  Timer {
     id: controlWatchdog
     interval: 4200000
     repeat: false
@@ -409,6 +451,21 @@ Item {
       root.foldersLoading = false
       if (exitCode === 0) root.applyFolders(String(foldersStdout.text || ""))
       else root.foldersError = root.elide(String(foldersStderr.text || "") || "Could not list Google Drive folders")
+    }
+  }
+
+  // A listing that fails keeps the last one: most accounts have no Shared
+  // Drives, and that is not an error to show them.
+  Process {
+    id: sharedProcess
+    running: false
+    command: []
+    stdout: StdioCollector { id: sharedStdout; waitForEnd: true }
+    onExited: function (exitCode) {
+      sharedWatchdog.stop()
+      if (exitCode !== 0) return
+      var parsed = Model.parseShared(String(sharedStdout.text || ""))
+      if (parsed.ok !== false) root.sharedDrives = parsed.drives
     }
   }
 
