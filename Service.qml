@@ -297,12 +297,12 @@ Item {
   }
 
   function openFolder() {
-    if (folderPath !== "") Quickshell.execDetached(["uwsm-app", "--", "nautilus", fileUri(folderPath)])
+    if (folderPath !== "") Quickshell.execDetached(["uwsm-app", "--", "xdg-open", fileUri(folderPath)])
   }
 
   function openBrowse() {
     if (browseActive && mountPath !== "")
-      Quickshell.execDetached(["uwsm-app", "--", "nautilus", fileUri(mountPath)])
+      Quickshell.execDetached(["uwsm-app", "--", "xdg-open", fileUri(mountPath)])
     else
       Quickshell.execDetached(["omarchy-launch-browser", "https://drive.google.com/drive/my-drive"])
   }

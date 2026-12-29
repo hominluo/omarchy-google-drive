@@ -61,11 +61,11 @@ a folder. Until a Drive remote exists it simply reports what's missing.
 | The backend | `python` |
 | Unmounting the browse view | `fuse3` |
 | Detecting mounts and dead endpoints | `util-linux` |
-| The **Open** buttons | `nautilus` |
+| The **Open** buttons, in your default file manager | `xdg-utils` |
 | The bar widget, and a systemd **user** session | Omarchy with the Quickshell bar |
 
 Only `rclone` is strictly required. Without `fuse3` the browse mount is
-unavailable; without `nautilus` the Open buttons do nothing. Syncing needs
+unavailable; without `xdg-utils` the Open buttons do nothing. Syncing needs
 neither.
 
 To remove it, see [Uninstall](#uninstall).

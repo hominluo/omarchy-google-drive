@@ -41,7 +41,7 @@ The plugin executes but does not bundle:
 | [rclone](https://rclone.org) | MIT | all syncing and mounting |
 | `fusermount3` (fuse3) | LGPL-2.1 | unmounting the browse view |
 | `findmnt` (util-linux) | GPL-2.0 | detecting mounts and dead endpoints |
-| `nautilus` | GPL-3.0 | the Open buttons |
+| `xdg-open` (xdg-utils) | MIT | the Open buttons |
 
 These are invoked as separate processes, not linked or redistributed, so their
 licenses do not extend to this plugin.

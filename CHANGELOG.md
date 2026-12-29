@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1 — 2026-12-29
+
+- **Open**, and right-clicking **Browse all**, use your default file manager
+  instead of always starting Nautilus (#7). Without Nautilus installed they did
+  nothing. Thanks to @israuor for the report and the fix.
+
 ## 1.1.0 — 2026-12-27
 
 - **More than one Google account** (#5). List them in the `accounts` setting;
